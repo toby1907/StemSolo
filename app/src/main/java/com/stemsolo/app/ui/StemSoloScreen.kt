@@ -13,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -82,8 +83,11 @@ import com.stemsolo.app.audio.MixPreset
 import com.stemsolo.app.audio.SavedTrack
 import com.stemsolo.app.audio.SeparatedStems
 import com.stemsolo.app.audio.SeparationProgress
+import com.stemsolo.app.audio.StemType
 import kotlinx.coroutines.launch
 import com.stemsolo.app.ui.icons.StudioIcons
+import com.stemsolo.app.ui.theme.AmberDrums
+import com.stemsolo.app.ui.theme.AmberDrumsDim
 import com.stemsolo.app.ui.theme.CoralVocal
 import com.stemsolo.app.ui.theme.CoralVocalDim
 import com.stemsolo.app.ui.theme.CyanInstrument
@@ -96,6 +100,8 @@ import com.stemsolo.app.ui.theme.StudioSurfaceElevated
 import com.stemsolo.app.ui.theme.TextMuted
 import com.stemsolo.app.ui.theme.TextPrimary
 import com.stemsolo.app.ui.theme.TextSecondary
+import com.stemsolo.app.ui.theme.VioletBass
+import com.stemsolo.app.ui.theme.VioletBassDim
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -110,7 +116,11 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
-    ) { /* Service runs either way; permission enables lockscreen media & progress notifications */ }
+    ) { granted ->
+        if (granted) {
+            com.stemsolo.app.service.StemSoloService.startOrSync(context)
+        }
+    }
 
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -139,7 +149,7 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
     val wavExporter = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("audio/wav")
     ) { uri ->
-        if (uri != null) viewModel.exportInstrumental(uri)
+        if (uri != null) viewModel.exportCurrentMix(uri)
     }
 
     LaunchedEffect(state.statusMessage) {
@@ -196,7 +206,7 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                         color = StudioSurfaceElevated,
                         border = BorderStroke(
                             1.dp,
-                            if (state.availableModelName != null && state.enginePreference != EnginePreference.SPECTRAL_DSP) {
+                            if (state.selectedModelName != null && state.enginePreference != EnginePreference.SPECTRAL_DSP) {
                                 CyanInstrument.copy(alpha = 0.6f)
                             } else {
                                 StudioOutline
@@ -253,16 +263,25 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                         stems = state.stems!!,
                         state = state,
                         onPickNewSong = { audioPicker.launch(arrayOf("audio/*")) },
-                        onTogglePlayPause = viewModel::togglePlayPause,
+                        onTogglePlayPause = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.POST_NOTIFICATIONS
+                                ) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                            viewModel.togglePlayPause()
+                        },
                         onSeekFraction = viewModel::seekToFraction,
                         onSkipBack = { viewModel.skipByMs(-10_000L) },
                         onSkipForward = { viewModel.skipByMs(10_000L) },
                         onSelectPreset = viewModel::selectPreset,
-                        onInstrumentalVolumeChange = viewModel::setInstrumentalVolume,
-                        onVocalVolumeChange = viewModel::setVocalVolume,
-                        onToggleInstrumentalMute = viewModel::toggleInstrumentalMute,
-                        onToggleVocalMute = viewModel::toggleVocalMute,
-                        onExportInstrumental = {
+                        onStemVolumeChange = viewModel::setStemVolume,
+                        onToggleStemMute = viewModel::toggleStemMute,
+                        onToggleStemSolo = viewModel::toggleStemSolo,
+                        onExportMix = {
                             wavExporter.launch(viewModel.suggestedExportFilename())
                         }
                     )
@@ -333,7 +352,8 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
         ) {
             EngineSettingsSheetContent(
                 state = state,
-                onSelectPreference = viewModel::setEnginePreference,
+                onSelectModel = viewModel::selectModel,
+                onSelectSpectralDsp = { viewModel.setEnginePreference(EnginePreference.SPECTRAL_DSP) },
                 onImportModel = { modelPicker.launch(arrayOf("*/*")) },
                 onRemoveImportedModel = viewModel::removeImportedModel,
                 onReprocessTrack = {
@@ -553,11 +573,10 @@ private fun StudioMixerContent(
     onSkipBack: () -> Unit,
     onSkipForward: () -> Unit,
     onSelectPreset: (MixPreset) -> Unit,
-    onInstrumentalVolumeChange: (Float) -> Unit,
-    onVocalVolumeChange: (Float) -> Unit,
-    onToggleInstrumentalMute: () -> Unit,
-    onToggleVocalMute: () -> Unit,
-    onExportInstrumental: () -> Unit
+    onStemVolumeChange: (StemType, Float) -> Unit,
+    onToggleStemMute: (StemType) -> Unit,
+    onToggleStemSolo: (StemType) -> Unit,
+    onExportMix: () -> Unit
 ) {
     // 1. Track Info + Waveform + Transport
     Card(
@@ -687,61 +706,108 @@ private fun StudioMixerContent(
     }
 
     // 2. Quick Listening Mode Switcher
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        PresetPill(
-            label = "Instruments",
-            selected = state.activePreset == MixPreset.INSTRUMENTS_ONLY,
-            accent = CyanInstrument,
-            onClick = { onSelectPreset(MixPreset.INSTRUMENTS_ONLY) },
-            modifier = Modifier.weight(1f)
-        )
-        PresetPill(
-            label = "Original",
-            selected = state.activePreset == MixPreset.ORIGINAL,
-            accent = EmeraldSuccess,
-            onClick = { onSelectPreset(MixPreset.ORIGINAL) },
-            modifier = Modifier.weight(1f)
-        )
-        PresetPill(
-            label = "Vocals Only",
-            selected = state.activePreset == MixPreset.VOCALS_ONLY,
-            accent = CoralVocal,
-            onClick = { onSelectPreset(MixPreset.VOCALS_ONLY) },
-            modifier = Modifier.weight(1f)
+    if (stems.isFourStem) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            PresetPill(
+                label = "Instruments",
+                selected = state.activePreset == MixPreset.INSTRUMENTS_ONLY,
+                accent = CyanInstrument,
+                onClick = { onSelectPreset(MixPreset.INSTRUMENTS_ONLY) },
+                modifier = Modifier.width(106.dp)
+            )
+            PresetPill(
+                label = "Original",
+                selected = state.activePreset == MixPreset.ORIGINAL,
+                accent = EmeraldSuccess,
+                onClick = { onSelectPreset(MixPreset.ORIGINAL) },
+                modifier = Modifier.width(88.dp)
+            )
+            PresetPill(
+                label = "Drums",
+                selected = state.activePreset == MixPreset.DRUMS_ONLY,
+                accent = AmberDrums,
+                onClick = { onSelectPreset(MixPreset.DRUMS_ONLY) },
+                modifier = Modifier.width(84.dp)
+            )
+            PresetPill(
+                label = "Bass",
+                selected = state.activePreset == MixPreset.BASS_ONLY,
+                accent = VioletBass,
+                onClick = { onSelectPreset(MixPreset.BASS_ONLY) },
+                modifier = Modifier.width(76.dp)
+            )
+            PresetPill(
+                label = "Vocals",
+                selected = state.activePreset == MixPreset.VOCALS_ONLY,
+                accent = CoralVocal,
+                onClick = { onSelectPreset(MixPreset.VOCALS_ONLY) },
+                modifier = Modifier.width(84.dp)
+            )
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            PresetPill(
+                label = "Instruments",
+                selected = state.activePreset == MixPreset.INSTRUMENTS_ONLY,
+                accent = CyanInstrument,
+                onClick = { onSelectPreset(MixPreset.INSTRUMENTS_ONLY) },
+                modifier = Modifier.weight(1f)
+            )
+            PresetPill(
+                label = "Original",
+                selected = state.activePreset == MixPreset.ORIGINAL,
+                accent = EmeraldSuccess,
+                onClick = { onSelectPreset(MixPreset.ORIGINAL) },
+                modifier = Modifier.weight(1f)
+            )
+            PresetPill(
+                label = "Vocals Only",
+                selected = state.activePreset == MixPreset.VOCALS_ONLY,
+                accent = CoralVocal,
+                onClick = { onSelectPreset(MixPreset.VOCALS_ONLY) },
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+
+    // 3. Individual Stem Faders (2-stem or 4-stem dynamically!)
+    stems.orderedStems.forEach { stemType ->
+        val (icon, accent, accentContainer) = stemVisualStyle(stemType)
+        val rawVolume = state.stemVolumes[stemType] ?: 1f
+        val isSolo = state.soloStem == stemType
+        val isEffectivelyMuted = state.isEffectivelyMuted(stemType)
+        StemChannelCard(
+            title = stemType.label,
+            subtitle = stemType.subtitle,
+            icon = icon,
+            accent = accent,
+            accentContainer = accentContainer,
+            volume = rawVolume,
+            effectivelyMuted = isEffectivelyMuted,
+            isSolo = isSolo,
+            showSoloButton = stems.isFourStem,
+            onVolumeChange = { onStemVolumeChange(stemType, it) },
+            onToggleMute = { onToggleStemMute(stemType) },
+            onToggleSolo = { onToggleStemSolo(stemType) }
         )
     }
 
-    // 3. Individual Stem Faders
-    StemChannelCard(
-        title = "Instruments",
-        subtitle = "Drums, bass, guitars, synths & accompaniment",
-        icon = StudioIcons.Instruments,
-        accent = CyanInstrument,
-        accentContainer = CyanInstrumentDim,
-        volume = state.instrumentalVolume,
-        muted = state.instrumentalMuted,
-        onVolumeChange = onInstrumentalVolumeChange,
-        onToggleMute = onToggleInstrumentalMute
-    )
-
-    StemChannelCard(
-        title = "Vocals",
-        subtitle = "Lead vocals & center-panned voice",
-        icon = StudioIcons.Vocals,
-        accent = CoralVocal,
-        accentContainer = CoralVocalDim,
-        volume = state.vocalVolume,
-        muted = state.vocalMuted,
-        onVolumeChange = onVocalVolumeChange,
-        onToggleMute = onToggleVocalMute
-    )
-
     // 4. Export Action
+    val exportLabel = if (state.activePreset == MixPreset.INSTRUMENTS_ONLY) {
+        "Export Instrumental (.wav)"
+    } else {
+        "Export Current Mix (.wav)"
+    }
     Button(
-        onClick = onExportInstrumental,
+        onClick = onExportMix,
         enabled = !state.isExporting,
         shape = RoundedCornerShape(16.dp),
         colors = ButtonDefaults.buttonColors(
@@ -769,7 +835,7 @@ private fun StudioMixerContent(
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = "Export Instrumental (.wav)",
+                text = exportLabel,
                 style = MaterialTheme.typography.titleMedium
             )
         }
@@ -867,6 +933,13 @@ private fun PresetPill(
     }
 }
 
+private fun stemVisualStyle(stemType: StemType): Triple<ImageVector, Color, Color> = when (stemType) {
+    StemType.DRUMS -> Triple(StudioIcons.Drums, AmberDrums, AmberDrumsDim)
+    StemType.BASS -> Triple(StudioIcons.Bass, VioletBass, VioletBassDim)
+    StemType.VOCALS -> Triple(StudioIcons.Vocals, CoralVocal, CoralVocalDim)
+    StemType.INSTRUMENTS, StemType.OTHER -> Triple(StudioIcons.Instruments, CyanInstrument, CyanInstrumentDim)
+}
+
 @Composable
 private fun StemChannelCard(
     title: String,
@@ -875,17 +948,24 @@ private fun StemChannelCard(
     accent: Color,
     accentContainer: Color,
     volume: Float,
-    muted: Boolean,
+    effectivelyMuted: Boolean,
+    isSolo: Boolean,
+    showSoloButton: Boolean,
     onVolumeChange: (Float) -> Unit,
-    onToggleMute: () -> Unit
+    onToggleMute: () -> Unit,
+    onToggleSolo: () -> Unit
 ) {
-    val effectivePercent = if (muted) 0 else (volume * 100).toInt()
+    val effectivePercent = if (effectivelyMuted) 0 else (volume * 100).toInt()
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = StudioSurface),
         border = BorderStroke(
             1.dp,
-            if (!muted && volume > 0.05f) accent.copy(alpha = 0.4f) else StudioOutline
+            when {
+                isSolo -> accent
+                !effectivelyMuted && volume > 0.05f -> accent.copy(alpha = 0.4f)
+                else -> StudioOutline
+            }
         ),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -923,17 +1003,34 @@ private fun StemChannelCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                if (showSoloButton) {
+                    Surface(
+                        onClick = onToggleSolo,
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (isSolo) accent else StudioSurfaceElevated,
+                        border = BorderStroke(1.dp, if (isSolo) accent else StudioOutline),
+                        modifier = Modifier.padding(end = 6.dp)
+                    ) {
+                        Text(
+                            text = "S",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isSolo) ObsidianBg else TextSecondary,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                        )
+                    }
+                }
                 Text(
                     text = "$effectivePercent%",
                     style = MaterialTheme.typography.titleMedium,
                     color = if (effectivePercent > 0) accent else TextMuted,
-                    modifier = Modifier.padding(end = 6.dp)
+                    modifier = Modifier.padding(end = 4.dp)
                 )
                 IconButton(onClick = onToggleMute) {
                     Icon(
-                        imageVector = if (muted || volume <= 0.01f) StudioIcons.VolumeOff else StudioIcons.VolumeOn,
+                        imageVector = if (effectivelyMuted) StudioIcons.VolumeOff else StudioIcons.VolumeOn,
                         contentDescription = "Mute $title",
-                        tint = if (muted || volume <= 0.01f) TextMuted else accent
+                        tint = if (effectivelyMuted) TextMuted else accent
                     )
                 }
             }
@@ -941,7 +1038,7 @@ private fun StemChannelCard(
             Spacer(modifier = Modifier.height(6.dp))
 
             Slider(
-                value = if (muted) 0f else volume,
+                value = if (effectivelyMuted) 0f else volume,
                 onValueChange = onVolumeChange,
                 valueRange = 0f..1f,
                 colors = SliderDefaults.colors(
@@ -957,7 +1054,8 @@ private fun StemChannelCard(
 @Composable
 private fun EngineSettingsSheetContent(
     state: StemSoloUiState,
-    onSelectPreference: (EnginePreference) -> Unit,
+    onSelectModel: (String) -> Unit,
+    onSelectSpectralDsp: () -> Unit,
     onImportModel: () -> Unit,
     onRemoveImportedModel: () -> Unit,
     onReprocessTrack: () -> Unit
@@ -975,29 +1073,33 @@ private fun EngineSettingsSheetContent(
             color = TextPrimary
         )
         Text(
-            text = "StemSolo includes a zero-download Spectral DSP isolator and supports loading custom TensorFlow Lite (.tflite) neural stem models on-device.",
+            text = "Choose between bundled 4-Stem AI (Drums, Bass, Other, Vocals), 2-Stem AI (faster), built-in Spectral DSP, or import your own .tflite model.",
             style = MaterialTheme.typography.bodyMedium,
             color = TextSecondary
         )
 
-        EngineOptionRow(
-            title = "Auto (Recommended)",
-            description = "Uses a .tflite neural model if loaded, otherwise runs built-in Spectral DSP.",
-            selected = state.enginePreference == EnginePreference.AUTO,
-            onClick = { onSelectPreference(EnginePreference.AUTO) }
-        )
+        val isDsp = state.enginePreference == EnginePreference.SPECTRAL_DSP
+        state.availableModels.forEach { model ->
+            val label = when {
+                model.displayName.contains("4stem", ignoreCase = true) ->
+                    "4-Stem AI (Drums • Bass • Other • Vocals)"
+                model.displayName.contains("2stem", ignoreCase = true) ->
+                    "2-Stem AI (Instruments • Vocals — Faster)"
+                else -> "AI Model (${model.displayName})"
+            }
+            EngineOptionRow(
+                title = label,
+                description = model.displayName,
+                selected = !isDsp && state.selectedModelName == model.displayName,
+                onClick = { onSelectModel(model.displayName) }
+            )
+        }
+
         EngineOptionRow(
             title = "Spectral DSP (Built-in)",
             description = "Fast STFT Mid/Side vocal suppression that preserves bass & stereo instruments.",
-            selected = state.enginePreference == EnginePreference.SPECTRAL_DSP,
-            onClick = { onSelectPreference(EnginePreference.SPECTRAL_DSP) }
-        )
-        EngineOptionRow(
-            title = "TensorFlow Lite AI Model",
-            description = state.availableModelName?.let { "Loaded: $it" }
-                ?: "No .tflite model loaded yet. Import one below or place in app/src/main/assets/.",
-            selected = state.enginePreference == EnginePreference.TFLITE_MODEL,
-            onClick = { onSelectPreference(EnginePreference.TFLITE_MODEL) }
+            selected = isDsp,
+            onClick = onSelectSpectralDsp
         )
 
         Row(

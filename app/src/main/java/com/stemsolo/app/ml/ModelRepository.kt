@@ -7,7 +7,8 @@ import com.stemsolo.app.audio.EnginePreference
 import java.io.File
 
 /**
- * Discovers bundled `.tflite` stem models in `assets/` or user-imported models in `filesDir/models/`,
+ * Discovers all bundled `.tflite` stem models in `assets/` and user-imported models in
+ * `filesDir/models/`, lets the user choose between them (preferring 4-stem models by default),
  * and constructs the appropriate on-device [StemSeparatorEngine].
  */
 class ModelRepository(private val context: Context) {
@@ -15,30 +16,51 @@ class ModelRepository(private val context: Context) {
     private val modelsDir: File
         get() = File(context.filesDir, "models").apply { if (!exists()) mkdirs() }
 
-    fun findAvailableModel(): TFLiteModelSource? {
-        // 1. Prefer user-imported model in internal storage
+    /**
+     * Lists all available `.tflite` models (imported models first, then bundled assets with
+     * 4-stem models prioritized ahead of 2-stem models).
+     */
+    fun listAvailableModels(): List<TFLiteModelSource> {
+        val result = mutableListOf<TFLiteModelSource>()
+
         val imported = modelsDir.listFiles { file ->
             file.isFile && file.name.endsWith(".tflite", ignoreCase = true)
-        }?.maxByOrNull { it.lastModified() }
-        if (imported != null) {
-            return TFLiteModelSource.LocalFile(imported)
-        }
+        }?.sortedByDescending { it.lastModified() }.orEmpty()
+        imported.forEach { result.add(TFLiteModelSource.LocalFile(it)) }
 
-        // 2. Check bundled assets folder
         val assets = try {
             context.assets.list("")?.toList().orEmpty()
         } catch (_: Exception) {
             emptyList()
         }
-        val bundled = assets.firstOrNull { it.endsWith(".tflite", ignoreCase = true) }
-        return bundled?.let { TFLiteModelSource.Asset(it) }
+        val bundled = assets
+            .filter { it.endsWith(".tflite", ignoreCase = true) }
+            .sortedByDescending { name ->
+                when {
+                    name.contains("4stem", ignoreCase = true) -> 2
+                    name.contains("5stem", ignoreCase = true) -> 3
+                    name.contains("2stem", ignoreCase = true) -> 1
+                    else -> 0
+                }
+            }
+        bundled.forEach { result.add(TFLiteModelSource.Asset(it)) }
+
+        return result
+    }
+
+    fun findAvailableModel(preferredName: String? = null): TFLiteModelSource? {
+        val all = listAvailableModels()
+        if (all.isEmpty()) return null
+        if (!preferredName.isNullOrBlank()) {
+            all.firstOrNull { it.displayName == preferredName }?.let { return it }
+        }
+        return all.first()
     }
 
     fun importModel(uri: Uri): TFLiteModelSource.LocalFile {
         val rawName = resolveFileName(uri)
         val safeName = if (rawName.endsWith(".tflite", ignoreCase = true)) rawName else "$rawName.tflite"
 
-        // Replace previous imported models to avoid wasting storage
         modelsDir.listFiles()?.forEach { it.delete() }
         val destination = File(modelsDir, safeName)
 
@@ -59,17 +81,14 @@ class ModelRepository(private val context: Context) {
         modelsDir.listFiles()?.forEach { it.delete() }
     }
 
-    fun resolveEngine(preference: EnginePreference): StemSeparatorEngine {
-        val model = findAvailableModel()
+    fun resolveEngine(
+        preference: EnginePreference,
+        selectedModelName: String? = null
+    ): StemSeparatorEngine {
+        val model = findAvailableModel(selectedModelName)
         return when (preference) {
             EnginePreference.SPECTRAL_DSP -> SpectralVocalCancellerEngine()
-            EnginePreference.TFLITE_MODEL -> {
-                if (model != null) {
-                    TFLiteStemSeparatorEngine(context, model)
-                } else {
-                    SpectralVocalCancellerEngine()
-                }
-            }
+            EnginePreference.TFLITE_MODEL,
             EnginePreference.AUTO -> {
                 if (model != null) {
                     TFLiteStemSeparatorEngine(context, model)

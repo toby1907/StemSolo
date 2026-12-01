@@ -269,6 +269,43 @@ object StudioIcons {
         }
     }
 
+    val Drums: ImageVector by lazy {
+        icon("Drums") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                // Drum body + drumsticks
+                moveTo(4f, 11f); horizontalLineTo(20f)
+                moveTo(5f, 11f); verticalLineTo(17f); curveTo(5f, 19f, 19f, 19f, 19f, 17f); verticalLineTo(11f)
+                moveTo(6f, 5f); lineTo(12f, 9f)
+                moveTo(18f, 5f); lineTo(12f, 9f)
+                moveTo(9f, 11f); verticalLineTo(18f)
+                moveTo(15f, 11f); verticalLineTo(18f)
+            }
+        }
+    }
+
+    val Bass: ImageVector by lazy {
+        icon("Bass") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                // Low-frequency subwoofer wave
+                moveTo(5f, 4f); horizontalLineTo(19f); verticalLineTo(20f); horizontalLineTo(5f); close()
+                moveTo(12f, 9f)
+                arcTo(4.5f, 4.5f, 0f, true, true, 11.99f, 9f)
+                moveTo(12f, 12f)
+                arcTo(1.5f, 1.5f, 0f, true, true, 11.99f, 12f)
+            }
+        }
+    }
+
     private inline fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector {
         return ImageVector.Builder(
             name = name,

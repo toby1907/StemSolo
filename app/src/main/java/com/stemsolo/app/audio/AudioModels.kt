@@ -16,10 +16,28 @@ enum class SeparationStage {
     FINALIZING
 }
 
+enum class StemType(val key: String, val label: String, val subtitle: String) {
+    INSTRUMENTS("instrumental", "Instruments", "Drums, bass, guitars, synths & accompaniment"),
+    DRUMS("drums", "Drums", "Kick, snare, hi-hats & percussion"),
+    BASS("bass", "Bass", "Bass guitar, 808s & low end"),
+    OTHER("other", "Other", "Guitars, keys, synths & melodies"),
+    VOCALS("vocals", "Vocals", "Lead vocals & vocal harmonies");
+
+    companion object {
+        val FOUR_STEM_ORDER: List<StemType> = listOf(DRUMS, BASS, OTHER, VOCALS)
+        val TWO_STEM_ORDER: List<StemType> = listOf(INSTRUMENTS, VOCALS)
+
+        fun fromKey(key: String): StemType? = entries.firstOrNull { it.key.equals(key, ignoreCase = true) }
+    }
+}
+
 enum class MixPreset {
     INSTRUMENTS_ONLY,
     ORIGINAL,
-    VOCALS_ONLY
+    VOCALS_ONLY,
+    DRUMS_ONLY,
+    BASS_ONLY,
+    OTHER_ONLY
 }
 
 enum class EnginePreference {
@@ -30,7 +48,6 @@ enum class EnginePreference {
 
 /**
  * Disk-backed decoded stereo 16-bit little-endian PCM track.
- * Keeping audio on disk instead of in giant heap arrays prevents OutOfMemoryError on long songs.
  */
 data class DecodedAudio(
     val title: String,
@@ -42,21 +59,66 @@ data class DecodedAudio(
 )
 
 /**
- * Disk-backed separated stereo 16-bit little-endian PCM stems.
+ * Disk-backed separated stereo 16-bit little-endian PCM stems (supports both 2-stem and 4-stem).
  */
 data class SeparatedStems(
     val title: String,
     val sampleRate: Int,
     val frameCount: Int,
     val durationMs: Long,
-    val instrumentalFile: File,
-    val vocalsFile: File,
+    val stemFiles: Map<StemType, File>,
     /** Normalized amplitude envelope [0f..1f] for waveform rendering. */
     val waveformPeaks: List<Float>,
     val engineName: String,
     val isNeuralModel: Boolean,
     val processingTimeMs: Long
-)
+) {
+    /** Convenience constructor for 2-stem engines and tests. */
+    constructor(
+        title: String,
+        sampleRate: Int,
+        frameCount: Int,
+        durationMs: Long,
+        instrumentalFile: File,
+        vocalsFile: File,
+        waveformPeaks: List<Float>,
+        engineName: String,
+        isNeuralModel: Boolean,
+        processingTimeMs: Long
+    ) : this(
+        title = title,
+        sampleRate = sampleRate,
+        frameCount = frameCount,
+        durationMs = durationMs,
+        stemFiles = linkedMapOf(
+            StemType.INSTRUMENTS to instrumentalFile,
+            StemType.VOCALS to vocalsFile
+        ),
+        waveformPeaks = waveformPeaks,
+        engineName = engineName,
+        isNeuralModel = isNeuralModel,
+        processingTimeMs = processingTimeMs
+    )
+
+    val isFourStem: Boolean
+        get() = StemType.DRUMS in stemFiles && StemType.BASS in stemFiles && StemType.OTHER in stemFiles
+
+    val orderedStems: List<StemType>
+        get() = if (isFourStem) {
+            StemType.FOUR_STEM_ORDER.filter { it in stemFiles }
+        } else {
+            StemType.TWO_STEM_ORDER.filter { it in stemFiles } +
+                stemFiles.keys.filter { it !in StemType.TWO_STEM_ORDER }
+        }
+
+    val instrumentalFile: File
+        get() = stemFiles[StemType.INSTRUMENTS]
+            ?: stemFiles[StemType.OTHER]
+            ?: stemFiles.values.first()
+
+    val vocalsFile: File
+        get() = stemFiles[StemType.VOCALS] ?: stemFiles.values.last()
+}
 
 data class SeparationProgress(
     val stage: SeparationStage,
@@ -105,10 +167,6 @@ object PcmFileIo {
         return result
     }
 
-    /**
-     * Reads [frameCount] stereo frames starting at [startFrame] into [dst] (as normalized floats).
-     * Frames past EOF are zero-filled.
-     */
     fun readRangeAsFloat(
         file: File,
         startFrame: Int,

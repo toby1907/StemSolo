@@ -22,20 +22,28 @@ data class SavedTrack(
     val sizeBytes: Long,
     val isCompressed: Boolean,
     val waveformPeaks: List<Float>,
-    val instrumentalFile: File,
-    val vocalsFile: File
+    val stemFiles: Map<StemType, File>
 ) {
+    val isFourStem: Boolean
+        get() = StemType.DRUMS in stemFiles && StemType.BASS in stemFiles && StemType.OTHER in stemFiles
+
+    val instrumentalFile: File
+        get() = stemFiles[StemType.INSTRUMENTS]
+            ?: stemFiles[StemType.OTHER]
+            ?: stemFiles.values.first()
+
+    val vocalsFile: File
+        get() = stemFiles[StemType.VOCALS] ?: stemFiles.values.last()
+
     fun toSeparatedStems(
-        playableInstrumentalFile: File = instrumentalFile,
-        playableVocalsFile: File = vocalsFile,
+        playableStemFiles: Map<StemType, File> = stemFiles,
         playableFrameCount: Int = frameCount
     ): SeparatedStems = SeparatedStems(
         title = title,
         sampleRate = sampleRate,
         frameCount = playableFrameCount,
         durationMs = durationMs,
-        instrumentalFile = playableInstrumentalFile,
-        vocalsFile = playableVocalsFile,
+        stemFiles = playableStemFiles,
         waveformPeaks = waveformPeaks,
         engineName = engineName,
         isNeuralModel = isNeuralModel,
@@ -44,10 +52,10 @@ data class SavedTrack(
 }
 
 /**
- * Persists separated instrumental & vocal stems inside an app-private directory.
+ * Persists separated stems (2-stem or 4-stem) inside an app-private directory.
  *
- * When a [StemAudioCodec] (such as [AacM4aCodec]) is supplied, stems are compressed to AAC `.m4a`
- * (~9x-11x smaller than raw 16-bit PCM) and decoded on-demand into a single-song playback cache.
+ * When a [StemAudioCodec] (such as [AacM4aCodec]) is supplied, all stems are compressed to AAC
+ * `.m4a` (~9x-11x smaller than raw 16-bit PCM) and decoded on-demand into a single-song cache.
  */
 class TrackLibraryRepository(
     private val libraryRoot: File,
@@ -60,14 +68,6 @@ class TrackLibraryRepository(
         }
     }
 
-    /**
-     * Saves [stems] into a permanent library folder.
-     *
-     * When [stemCodec] is configured, encodes [stems.instrumentalFile] and [stems.vocalsFile]
-     * to compressed files (leaving the original PCM files untouched so the caller can keep playing
-     * them immediately without decoding again). If encoding fails or no codec is set, falls back
-     * to saving raw PCM files.
-     */
     fun save(
         stems: SeparatedStems,
         createdAtMs: Long = System.currentTimeMillis(),
@@ -79,37 +79,44 @@ class TrackLibraryRepository(
         val trackDir = File(libraryRoot, id).apply { mkdirs() }
 
         try {
+            val ordered = stems.orderedStems
+            val stemCount = ordered.size.coerceAtLeast(1)
             var compressed = false
-            var dstInst = File(trackDir, FILE_INSTRUMENTAL_PCM)
-            var dstVox = File(trackDir, FILE_VOCALS_PCM)
+            val savedMap = LinkedHashMap<StemType, File>()
 
             val codec = stemCodec
             if (codec != null) {
-                val encInst = File(trackDir, "instrumental.${codec.fileExtension}")
-                val encVox = File(trackDir, "vocals.${codec.fileExtension}")
+                val encodedTemp = LinkedHashMap<StemType, File>()
                 val encodedOk = try {
-                    codec.encodePcm16(stems.instrumentalFile, stems.sampleRate, encInst) { p ->
-                        onProgress(p * 0.5f)
+                    ordered.forEachIndexed { idx, stemType ->
+                        val src = stems.stemFiles[stemType]
+                            ?: throw IllegalStateException("Missing stem file for $stemType")
+                        val dst = File(trackDir, "${stemType.key}.${codec.fileExtension}")
+                        codec.encodePcm16(src, stems.sampleRate, dst) { p ->
+                            onProgress((idx + p) / stemCount)
+                        }
+                        if (dst.length() <= 0L) throw IllegalStateException("Empty encoded stem")
+                        encodedTemp[stemType] = dst
                     }
-                    codec.encodePcm16(stems.vocalsFile, stems.sampleRate, encVox) { p ->
-                        onProgress(0.5f + p * 0.5f)
-                    }
-                    encInst.length() > 0L && encVox.length() > 0L
+                    true
                 } catch (_: Throwable) {
-                    encInst.delete()
-                    encVox.delete()
+                    encodedTemp.values.forEach { it.delete() }
                     false
                 }
                 if (encodedOk) {
-                    dstInst = encInst
-                    dstVox = encVox
+                    savedMap.putAll(encodedTemp)
                     compressed = true
                 }
             }
 
             if (!compressed) {
-                copyFile(stems.instrumentalFile, dstInst)
-                copyFile(stems.vocalsFile, dstVox)
+                ordered.forEachIndexed { idx, stemType ->
+                    val src = stems.stemFiles[stemType] ?: return@forEachIndexed
+                    val dst = File(trackDir, "${stemType.key}.pcm")
+                    copyFile(src, dst)
+                    savedMap[stemType] = dst
+                    onProgress((idx + 1f) / stemCount)
+                }
             }
 
             val props = Properties().apply {
@@ -123,8 +130,13 @@ class TrackLibraryRepository(
                 setProperty(KEY_PROC_MS, stems.processingTimeMs.toString())
                 setProperty(KEY_CREATED_AT, createdAtMs.toString())
                 setProperty(KEY_COMPRESSED, compressed.toString())
-                setProperty(KEY_INST_NAME, dstInst.name)
-                setProperty(KEY_VOX_NAME, dstVox.name)
+                setProperty(KEY_STEM_KEYS, savedMap.keys.joinToString(",") { it.key })
+                savedMap.forEach { (type, file) ->
+                    setProperty(KEY_STEM_FILE_PREFIX + type.key, file.name)
+                }
+                // Backwards-compatible keys for 2-stem readers
+                savedMap[StemType.INSTRUMENTS]?.let { setProperty(KEY_INST_NAME, it.name) }
+                savedMap[StemType.VOCALS]?.let { setProperty(KEY_VOX_NAME, it.name) }
                 setProperty(KEY_PEAKS, stems.waveformPeaks.joinToString(",") { "%.4f".format(Locale.US, it) })
             }
 
@@ -132,6 +144,7 @@ class TrackLibraryRepository(
                 props.store(writer, "StemSolo Saved Track")
             }
 
+            val totalBytes = savedMap.values.sumOf { it.length() }
             return SavedTrack(
                 id = id,
                 title = stems.title,
@@ -142,11 +155,10 @@ class TrackLibraryRepository(
                 isNeuralModel = stems.isNeuralModel,
                 processingTimeMs = stems.processingTimeMs,
                 createdAtMs = createdAtMs,
-                sizeBytes = dstInst.length() + dstVox.length(),
+                sizeBytes = totalBytes,
                 isCompressed = compressed,
                 waveformPeaks = stems.waveformPeaks,
-                instrumentalFile = dstInst,
-                vocalsFile = dstVox
+                stemFiles = savedMap
             )
         } catch (e: Throwable) {
             trackDir.deleteRecursively()
@@ -154,12 +166,6 @@ class TrackLibraryRepository(
         }
     }
 
-    /**
-     * Prepares a [SavedTrack] for sample-accurate [StemAudioPlayer] playback.
-     * - Raw PCM tracks return immediately.
-     * - Compressed tracks (.m4a) are decoded into [playbackCacheDir] (keeping only the active song
-     *   decoded in cache so storage stays minimal).
-     */
     fun prepareForPlayback(track: SavedTrack, playbackCacheDir: File): SeparatedStems {
         if (!track.isCompressed) {
             return track.toSeparatedStems()
@@ -167,31 +173,34 @@ class TrackLibraryRepository(
         val codec = stemCodec ?: throw IllegalStateException("Audio codec unavailable for compressed track.")
         if (!playbackCacheDir.exists()) playbackCacheDir.mkdirs()
 
-        val cachedInst = File(playbackCacheDir, "${track.id}_inst.pcm")
-        val cachedVox = File(playbackCacheDir, "${track.id}_vox.pcm")
-
-        if (!cachedInst.isFile || !cachedVox.isFile || cachedInst.length() <= 0L || cachedVox.length() <= 0L) {
-            // Keep only the currently playing song decoded in cache
-            playbackCacheDir.listFiles()?.forEach { it.delete() }
-            codec.decodeToPcm16(track.instrumentalFile, cachedInst)
-            codec.decodeToPcm16(track.vocalsFile, cachedVox)
+        val cachedMap = LinkedHashMap<StemType, File>()
+        var needsDecode = false
+        for (type in track.stemFiles.keys) {
+            val cached = File(playbackCacheDir, "${track.id}_${type.key}.pcm")
+            cachedMap[type] = cached
+            if (!cached.isFile || cached.length() <= 0L) {
+                needsDecode = true
+            }
         }
 
-        val decodedFrames = minOf(
-            (cachedInst.length() / PcmFileIo.BYTES_PER_FRAME).toInt(),
-            (cachedVox.length() / PcmFileIo.BYTES_PER_FRAME).toInt()
-        ).coerceAtLeast(1)
+        if (needsDecode) {
+            playbackCacheDir.listFiles()?.forEach { it.delete() }
+            for ((type, encodedFile) in track.stemFiles) {
+                val dstPcm = cachedMap[type]!!
+                codec.decodeToPcm16(encodedFile, dstPcm)
+            }
+        }
+
+        val decodedFrames = cachedMap.values
+            .minOfOrNull { (it.length() / PcmFileIo.BYTES_PER_FRAME).toInt() }
+            ?.coerceAtLeast(1) ?: 1
 
         return track.toSeparatedStems(
-            playableInstrumentalFile = cachedInst,
-            playableVocalsFile = cachedVox,
+            playableStemFiles = cachedMap,
             playableFrameCount = decodedFrames
         )
     }
 
-    /**
-     * Lists all valid saved tracks sorted newest first.
-     */
     fun listAll(): List<SavedTrack> {
         val dirs = libraryRoot.listFiles { f -> f.isDirectory } ?: return emptyList()
         return dirs.mapNotNull { readTrackDir(it) }
@@ -216,20 +225,38 @@ class TrackLibraryRepository(
             InputStreamReader(FileInputStream(metaFile), Charsets.UTF_8).use { reader ->
                 props.load(reader)
             }
-            val instName = props.getProperty(KEY_INST_NAME)?.takeIf { it.isNotBlank() } ?: FILE_INSTRUMENTAL_PCM
-            val voxName = props.getProperty(KEY_VOX_NAME)?.takeIf { it.isNotBlank() } ?: FILE_VOCALS_PCM
-            val instFile = File(dir, instName)
-            val voxFile = File(dir, voxName)
-            if (!instFile.isFile || !voxFile.isFile) return null
 
+            val stemFiles = LinkedHashMap<StemType, File>()
+            val stemKeysRaw = props.getProperty(KEY_STEM_KEYS)
+            if (!stemKeysRaw.isNullOrBlank()) {
+                for (key in stemKeysRaw.split(",")) {
+                    val type = StemType.fromKey(key.trim()) ?: continue
+                    val fileName = props.getProperty(KEY_STEM_FILE_PREFIX + type.key) ?: continue
+                    val file = File(dir, fileName)
+                    if (!file.isFile) return null
+                    stemFiles[type] = file
+                }
+            } else {
+                // Legacy 2-stem metadata format
+                val instName = props.getProperty(KEY_INST_NAME)?.takeIf { it.isNotBlank() } ?: FILE_INSTRUMENTAL_PCM
+                val voxName = props.getProperty(KEY_VOX_NAME)?.takeIf { it.isNotBlank() } ?: FILE_VOCALS_PCM
+                val instFile = File(dir, instName)
+                val voxFile = File(dir, voxName)
+                if (!instFile.isFile || !voxFile.isFile) return null
+                stemFiles[StemType.INSTRUMENTS] = instFile
+                stemFiles[StemType.VOCALS] = voxFile
+            }
+            if (stemFiles.isEmpty()) return null
+
+            val firstFile = stemFiles.values.first()
             val isCompressed = props.getProperty(KEY_COMPRESSED)?.toBoolean()
-                ?: !instName.endsWith(".pcm", ignoreCase = true)
+                ?: !firstFile.name.endsWith(".pcm", ignoreCase = true)
 
             val id = props.getProperty(KEY_ID)?.takeIf { it.isNotBlank() } ?: dir.name
             val title = props.getProperty(KEY_TITLE)?.takeIf { it.isNotBlank() } ?: "Saved Track"
             val sampleRate = props.getProperty(KEY_SAMPLE_RATE)?.toIntOrNull() ?: 44100
             val frameCount = props.getProperty(KEY_FRAME_COUNT)?.toIntOrNull()
-                ?: if (!isCompressed) (instFile.length() / PcmFileIo.BYTES_PER_FRAME).toInt() else 0
+                ?: if (!isCompressed) (firstFile.length() / PcmFileIo.BYTES_PER_FRAME).toInt() else 0
             val durationMs = props.getProperty(KEY_DURATION_MS)?.toLongOrNull()
                 ?: ((frameCount.toLong() * 1000L) / sampleRate.coerceAtLeast(1))
             val engineName = props.getProperty(KEY_ENGINE_NAME) ?: "Saved Engine"
@@ -240,7 +267,7 @@ class TrackLibraryRepository(
             val peaks = if (peaksRaw.isNotBlank()) {
                 peaksRaw.split(",").mapNotNull { it.trim().toFloatOrNull() }
             } else if (!isCompressed) {
-                PcmFileIo.computeWaveformPeaks(instFile)
+                PcmFileIo.computeWaveformPeaks(firstFile)
             } else {
                 List(64) { 0.35f }
             }
@@ -255,11 +282,10 @@ class TrackLibraryRepository(
                 isNeuralModel = isNeural,
                 processingTimeMs = procMs,
                 createdAtMs = createdAtMs,
-                sizeBytes = instFile.length() + voxFile.length(),
+                sizeBytes = stemFiles.values.sumOf { it.length() },
                 isCompressed = isCompressed,
                 waveformPeaks = peaks,
-                instrumentalFile = instFile,
-                vocalsFile = voxFile
+                stemFiles = stemFiles
             )
         } catch (_: Exception) {
             null
@@ -290,6 +316,8 @@ class TrackLibraryRepository(
         private const val KEY_PROC_MS = "processingTimeMs"
         private const val KEY_CREATED_AT = "createdAtMs"
         private const val KEY_COMPRESSED = "isCompressed"
+        private const val KEY_STEM_KEYS = "stemKeys"
+        private const val KEY_STEM_FILE_PREFIX = "stemFile."
         private const val KEY_INST_NAME = "instFileName"
         private const val KEY_VOX_NAME = "voxFileName"
         private const val KEY_PEAKS = "waveformPeaks"

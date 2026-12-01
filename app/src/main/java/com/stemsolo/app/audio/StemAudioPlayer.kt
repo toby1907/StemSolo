@@ -26,12 +26,11 @@ data class PlaybackState(
 )
 
 /**
- * Sample-accurate dual-stem audio player backed by a single serialized Android AudioTrack.
+ * Sample-accurate multi-stem (2-stem or 4-stem) audio player backed by a single serialized
+ * Android AudioTrack.
  *
- * - Uses a dedicated single-thread dispatcher so a previous AudioTrack is always released before
- *   a new one can be created (preventing AudioFlinger status -12 track exhaustion).
- * - Handles live scrubbing (`seekToMs`) in-place via an atomic seek request without tearing down
- *   or recreating the AudioTrack, allowing silky-smooth 60fps waveform dragging.
+ * Streams all active stem PCM files in lockstep (~23 ms frames) so live faders, Mute/Solo toggles,
+ * and 60fps waveform scrubbing respond immediately with zero drift and zero AudioTrack recreation.
  */
 class StemAudioPlayer {
 
@@ -55,10 +54,13 @@ class StemAudioPlayer {
     private val pendingSeekFrame = AtomicInteger(NO_SEEK)
 
     @Volatile
-    private var instGain: Float = 1f
-
-    @Volatile
-    private var vocalGain: Float = 0f
+    private var stemGains: Map<StemType, Float> = mapOf(
+        StemType.INSTRUMENTS to 1f,
+        StemType.DRUMS to 1f,
+        StemType.BASS to 1f,
+        StemType.OTHER to 1f,
+        StemType.VOCALS to 0f
+    )
 
     private val _playbackState = MutableStateFlow(PlaybackState())
     val playbackState: StateFlow<PlaybackState> = _playbackState.asStateFlow()
@@ -76,8 +78,19 @@ class StemAudioPlayer {
     }
 
     fun setGains(instrumental: Float, vocal: Float) {
-        instGain = instrumental.coerceIn(0f, 1.5f)
-        vocalGain = vocal.coerceIn(0f, 1.5f)
+        val inst = instrumental.coerceIn(0f, 1.5f)
+        val vox = vocal.coerceIn(0f, 1.5f)
+        stemGains = mapOf(
+            StemType.INSTRUMENTS to inst,
+            StemType.DRUMS to inst,
+            StemType.BASS to inst,
+            StemType.OTHER to inst,
+            StemType.VOCALS to vox
+        )
+    }
+
+    fun setStemGains(gains: Map<StemType, Float>) {
+        stemGains = gains.mapValues { (_, v) -> v.coerceIn(0f, 1.5f) }
     }
 
     fun play() {
@@ -116,10 +129,6 @@ class StemAudioPlayer {
         if (shouldPlay && _playbackState.value.isPlaying) pause() else play()
     }
 
-    /**
-     * Seeks without destroying or recreating the active AudioTrack, so dragging the waveform
-     * scrubber at 60fps never spawns extra AudioTrack instances.
-     */
     fun seekToMs(targetMs: Long) {
         val currentStems = stems ?: return
         val clampedMs = targetMs.coerceIn(0L, currentStems.durationMs)
@@ -140,6 +149,13 @@ class StemAudioPlayer {
     }
 
     private fun streamAudio(track: SeparatedStems) {
+        val orderedTypes = track.orderedStems
+        if (orderedTypes.isEmpty()) {
+            shouldPlay = false
+            _playbackState.value = _playbackState.value.copy(isPlaying = false)
+            return
+        }
+
         val sampleRate = track.sampleRate.coerceIn(8000, 192000)
         val minBufBytes = AudioTrack.getMinBufferSize(
             sampleRate,
@@ -172,31 +188,33 @@ class StemAudioPlayer {
         }
 
         val chunkFrames = 1024
-        val instBytes = ByteArray(chunkFrames * PcmFileIo.BYTES_PER_FRAME)
-        val voxBytes = ByteArray(chunkFrames * PcmFileIo.BYTES_PER_FRAME)
+        val stemCount = orderedTypes.size
+        val stemBuffers = Array(stemCount) { ByteArray(chunkFrames * PcmFileIo.BYTES_PER_FRAME) }
+        val localGains = FloatArray(stemCount)
         val outShorts = ShortArray(chunkFrames * 2)
         val totalFrames = track.frameCount
 
-        var instRaf: RandomAccessFile? = null
-        var voxRaf: RandomAccessFile? = null
+        val rafs = arrayOfNulls<RandomAccessFile>(stemCount)
 
         try {
-            instRaf = RandomAccessFile(track.instrumentalFile, "r")
-            voxRaf = RandomAccessFile(track.vocalsFile, "r")
             val initialByteOffset = frameCursor.get().toLong() * PcmFileIo.BYTES_PER_FRAME
-            instRaf.seek(initialByteOffset)
-            voxRaf.seek(initialByteOffset)
+            for (s in 0 until stemCount) {
+                val file = track.stemFiles[orderedTypes[s]] ?: continue
+                val raf = RandomAccessFile(file, "r")
+                raf.seek(initialByteOffset.coerceAtMost(raf.length()))
+                rafs[s] = raf
+            }
 
             audioTrack.play()
             var lastUiUpdateMs = 0L
 
             while (shouldPlay && scope.isActive) {
-                // Apply any in-place seek request immediately on the same AudioTrack
                 val seekFrame = pendingSeekFrame.getAndSet(NO_SEEK)
                 if (seekFrame >= 0) {
                     val byteOffset = seekFrame.toLong() * PcmFileIo.BYTES_PER_FRAME
-                    instRaf.seek(byteOffset)
-                    voxRaf.seek(byteOffset)
+                    for (s in 0 until stemCount) {
+                        rafs[s]?.let { raf -> raf.seek(byteOffset.coerceAtMost(raf.length())) }
+                    }
                     frameCursor.set(seekFrame)
                 }
 
@@ -213,30 +231,44 @@ class StemAudioPlayer {
 
                 val framesToRead = min(chunkFrames, totalFrames - startFrame)
                 val bytesToRead = framesToRead * PcmFileIo.BYTES_PER_FRAME
-                val readInst = readFullyOrEof(instRaf, instBytes, bytesToRead)
-                val readVox = readFullyOrEof(voxRaf, voxBytes, bytesToRead)
-                val validFrames = min(readInst, readVox) / PcmFileIo.BYTES_PER_FRAME
+
+                var minBytesRead = bytesToRead
+                for (s in 0 until stemCount) {
+                    val raf = rafs[s]
+                    if (raf != null) {
+                        val r = readFullyOrEof(raf, stemBuffers[s], bytesToRead)
+                        if (r < minBytesRead) minBytesRead = r
+                    }
+                }
+                val validFrames = minBytesRead / PcmFileIo.BYTES_PER_FRAME
                 if (validFrames <= 0) break
 
-                val gInst = instGain
-                val gVox = vocalGain
+                val gainSnapshot = stemGains
+                for (s in 0 until stemCount) {
+                    localGains[s] = gainSnapshot[orderedTypes[s]] ?: 0f
+                }
 
                 for (f in 0 until validFrames) {
                     val bi = f * 4
-                    val instL = ((instBytes[bi + 1].toInt() shl 8) or (instBytes[bi].toInt() and 0xFF)).toFloat()
-                    val instR = ((instBytes[bi + 3].toInt() shl 8) or (instBytes[bi + 2].toInt() and 0xFF)).toFloat()
-                    val voxL = ((voxBytes[bi + 1].toInt() shl 8) or (voxBytes[bi].toInt() and 0xFF)).toFloat()
-                    val voxR = ((voxBytes[bi + 3].toInt() shl 8) or (voxBytes[bi + 2].toInt() and 0xFF)).toFloat()
-
+                    var sumL = 0f
+                    var sumR = 0f
+                    for (s in 0 until stemCount) {
+                        val g = localGains[s]
+                        if (g <= 0.0001f) continue
+                        val b = stemBuffers[s]
+                        val l = ((b[bi + 1].toInt() shl 8) or (b[bi].toInt() and 0xFF)).toFloat()
+                        val r = ((b[bi + 3].toInt() shl 8) or (b[bi + 2].toInt() and 0xFF)).toFloat()
+                        sumL += l * g
+                        sumR += r * g
+                    }
                     val outIdx = f * 2
-                    outShorts[outIdx] = (instL * gInst + voxL * gVox).roundToInt().coerceIn(-32768, 32767).toShort()
-                    outShorts[outIdx + 1] = (instR * gInst + voxR * gVox).roundToInt().coerceIn(-32768, 32767).toShort()
+                    outShorts[outIdx] = sumL.roundToInt().coerceIn(-32768, 32767).toShort()
+                    outShorts[outIdx + 1] = sumR.roundToInt().coerceIn(-32768, 32767).toShort()
                 }
 
                 val written = audioTrack.write(outShorts, 0, validFrames * 2)
                 if (written < 0) break
 
-                // Only advance cursor if a newer seek didn't just jump us elsewhere
                 if (pendingSeekFrame.get() == NO_SEEK) {
                     val nextFrame = startFrame + validFrames
                     frameCursor.set(nextFrame)
@@ -253,8 +285,9 @@ class StemAudioPlayer {
                 }
             }
         } finally {
-            try { instRaf?.close() } catch (_: Exception) {}
-            try { voxRaf?.close() } catch (_: Exception) {}
+            for (raf in rafs) {
+                try { raf?.close() } catch (_: Exception) {}
+            }
             try {
                 audioTrack.pause()
                 audioTrack.flush()
