@@ -1,0 +1,1034 @@
+package com.stemsolo.app.ui
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.stemsolo.app.audio.EnginePreference
+import com.stemsolo.app.audio.MixPreset
+import com.stemsolo.app.audio.SeparatedStems
+import com.stemsolo.app.audio.SeparationProgress
+import com.stemsolo.app.ui.icons.StudioIcons
+import com.stemsolo.app.ui.theme.CoralVocal
+import com.stemsolo.app.ui.theme.CoralVocalDim
+import com.stemsolo.app.ui.theme.CyanInstrument
+import com.stemsolo.app.ui.theme.CyanInstrumentDim
+import com.stemsolo.app.ui.theme.EmeraldSuccess
+import com.stemsolo.app.ui.theme.ObsidianBg
+import com.stemsolo.app.ui.theme.StudioOutline
+import com.stemsolo.app.ui.theme.StudioSurface
+import com.stemsolo.app.ui.theme.StudioSurfaceElevated
+import com.stemsolo.app.ui.theme.TextMuted
+import com.stemsolo.app.ui.theme.TextPrimary
+import com.stemsolo.app.ui.theme.TextSecondary
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun StemSoloScreen(viewModel: StemSoloViewModel) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
+    var showEngineSheet by remember { mutableStateOf(false) }
+
+    val audioPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.onAudioSelected(uri)
+    }
+
+    val modelPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.onModelSelected(uri)
+    }
+
+    val wavExporter = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("audio/wav")
+    ) { uri ->
+        if (uri != null) viewModel.exportInstrumental(uri)
+    }
+
+    LaunchedEffect(state.statusMessage) {
+        val msg = state.statusMessage
+        if (msg != null) {
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearStatus()
+        }
+    }
+
+    Scaffold(
+        containerColor = ObsidianBg,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = ObsidianBg),
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    Brush.linearGradient(listOf(CyanInstrument, Color(0xFF0284C7)))
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = StudioIcons.Instruments,
+                                contentDescription = null,
+                                tint = Color(0xFF042F38),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "StemSolo",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "On-Device Instrumental Isolator",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    Surface(
+                        onClick = { showEngineSheet = true },
+                        shape = RoundedCornerShape(20.dp),
+                        color = StudioSurfaceElevated,
+                        border = BorderStroke(
+                            1.dp,
+                            if (state.availableModelName != null && state.enginePreference != EnginePreference.SPECTRAL_DSP) {
+                                CyanInstrument.copy(alpha = 0.6f)
+                            } else {
+                                StudioOutline
+                            }
+                        ),
+                        modifier = Modifier.padding(end = 12.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = StudioIcons.AiChip,
+                                contentDescription = "Engine settings",
+                                tint = CyanInstrument,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = state.activeEngineLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TextPrimary
+                            )
+                        }
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            AnimatedVisibility(visible = state.errorMessage != null) {
+                state.errorMessage?.let { error ->
+                    ErrorBanner(message = error, onDismiss = viewModel::clearError)
+                }
+            }
+
+            when {
+                state.isProcessing && state.progress != null -> {
+                    ProcessingCard(
+                        progress = state.progress!!,
+                        onCancel = viewModel::cancelSeparation
+                    )
+                }
+
+                state.stems != null -> {
+                    StudioMixerContent(
+                        stems = state.stems!!,
+                        state = state,
+                        onPickNewSong = { audioPicker.launch(arrayOf("audio/*")) },
+                        onTogglePlayPause = viewModel::togglePlayPause,
+                        onSeekFraction = viewModel::seekToFraction,
+                        onSkipBack = { viewModel.skipByMs(-10_000L) },
+                        onSkipForward = { viewModel.skipByMs(10_000L) },
+                        onSelectPreset = viewModel::selectPreset,
+                        onInstrumentalVolumeChange = viewModel::setInstrumentalVolume,
+                        onVocalVolumeChange = viewModel::setVocalVolume,
+                        onToggleInstrumentalMute = viewModel::toggleInstrumentalMute,
+                        onToggleVocalMute = viewModel::toggleVocalMute,
+                        onExportInstrumental = {
+                            wavExporter.launch(viewModel.suggestedExportFilename())
+                        }
+                    )
+                }
+
+                else -> {
+                    ImportHeroCard(
+                        engineLabel = state.activeEngineLabel,
+                        onPickSong = { audioPicker.launch(arrayOf("audio/*")) },
+                        onOpenModelSettings = { showEngineSheet = true }
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+
+    if (showEngineSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showEngineSheet = false },
+            sheetState = sheetState,
+            containerColor = StudioSurface
+        ) {
+            EngineSettingsSheetContent(
+                state = state,
+                onSelectPreference = viewModel::setEnginePreference,
+                onImportModel = { modelPicker.launch(arrayOf("*/*")) },
+                onRemoveImportedModel = viewModel::removeImportedModel,
+                onReprocessTrack = {
+                    showEngineSheet = false
+                    viewModel.reprocessCurrentTrack()
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun ImportHeroCard(
+    engineLabel: String,
+    onPickSong: () -> Unit,
+    onOpenModelSettings: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = StudioSurface),
+        border = BorderStroke(1.dp, StudioOutline),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(CircleShape)
+                    .background(CyanInstrumentDim),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = StudioIcons.MusicNote,
+                    contentDescription = null,
+                    tint = CyanInstrument,
+                    modifier = Modifier.size(34.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            Text(
+                text = "Listen to the Instruments Only",
+                style = MaterialTheme.typography.headlineSmall,
+                color = TextPrimary
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Text(
+                text = "Import any song stored on your phone. StemSolo strips lead vocals locally on your device — offline, private, and with zero server costs.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary
+            )
+
+            Spacer(modifier = Modifier.height(20.dp))
+
+            Button(
+                onClick = onPickSong,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = CyanInstrument,
+                    contentColor = Color(0xFF042F38)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+            ) {
+                Icon(
+                    imageVector = StudioIcons.Upload,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Select Song from Device",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                listOf("MP3", "WAV", "M4A", "FLAC", "OGG").forEach { fmt ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = StudioSurfaceElevated,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = fmt,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Surface(
+                onClick = onOpenModelSettings,
+                shape = RoundedCornerShape(14.dp),
+                color = StudioSurfaceElevated,
+                border = BorderStroke(1.dp, StudioOutline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(14.dp)
+                ) {
+                    Icon(
+                        imageVector = StudioIcons.AiChip,
+                        contentDescription = null,
+                        tint = CyanInstrument,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Active Engine: $engineLabel",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "Tap to load a custom .tflite neural separation model",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextSecondary
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProcessingCard(
+    progress: SeparationProgress,
+    onCancel: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = StudioSurface),
+        border = BorderStroke(1.dp, CyanInstrument.copy(alpha = 0.4f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            CircularProgressIndicator(
+                color = CyanInstrument,
+                trackColor = StudioSurfaceElevated,
+                strokeWidth = 4.dp,
+                modifier = Modifier.size(48.dp)
+            )
+            Spacer(modifier = Modifier.height(18.dp))
+            Text(
+                text = "Separating Audio Stems",
+                style = MaterialTheme.typography.titleLarge,
+                color = TextPrimary
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = progress.statusText,
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary
+            )
+            Spacer(modifier = Modifier.height(18.dp))
+            LinearProgressIndicator(
+                progress = { progress.fraction.coerceIn(0f, 1f) },
+                color = CyanInstrument,
+                trackColor = StudioSurfaceElevated,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp)
+                    .clip(RoundedCornerShape(4.dp))
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "${(progress.fraction * 100).toInt()}%",
+                style = MaterialTheme.typography.labelMedium,
+                color = CyanInstrument
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            TextButton(onClick = onCancel) {
+                Text("Cancel", color = CoralVocal)
+            }
+        }
+    }
+}
+
+@Composable
+private fun StudioMixerContent(
+    stems: SeparatedStems,
+    state: StemSoloUiState,
+    onPickNewSong: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onSeekFraction: (Float) -> Unit,
+    onSkipBack: () -> Unit,
+    onSkipForward: () -> Unit,
+    onSelectPreset: (MixPreset) -> Unit,
+    onInstrumentalVolumeChange: (Float) -> Unit,
+    onVocalVolumeChange: (Float) -> Unit,
+    onToggleInstrumentalMute: () -> Unit,
+    onToggleVocalMute: () -> Unit,
+    onExportInstrumental: () -> Unit
+) {
+    // 1. Track Info + Waveform + Transport
+    Card(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = StudioSurface),
+        border = BorderStroke(1.dp, StudioOutline),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(20.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stems.title,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "${stems.sampleRate / 1000.0} kHz • ${stems.engineName}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = onPickNewSong,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, StudioOutline)
+                ) {
+                    Text("Change", color = TextPrimary)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(20.dp))
+
+            val progressFraction = if (state.durationMs > 0L) {
+                (state.positionMs.toFloat() / state.durationMs).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+
+            WaveformScrubber(
+                peaks = stems.waveformPeaks,
+                progressFraction = progressFraction,
+                onSeekFraction = onSeekFraction,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(74.dp)
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = formatTime(state.positionMs),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = CyanInstrument
+                )
+                Text(
+                    text = formatTime(state.durationMs),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextSecondary
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = onSkipBack,
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Icon(
+                        imageVector = StudioIcons.Rewind10,
+                        contentDescription = "Back 10 seconds",
+                        tint = TextPrimary,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(24.dp))
+
+                FilledIconButton(
+                    onClick = onTogglePlayPause,
+                    shape = CircleShape,
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = CyanInstrument,
+                        contentColor = Color(0xFF042F38)
+                    ),
+                    modifier = Modifier.size(64.dp)
+                ) {
+                    Icon(
+                        imageVector = if (state.isPlaying) StudioIcons.Pause else StudioIcons.Play,
+                        contentDescription = if (state.isPlaying) "Pause" else "Play",
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(24.dp))
+
+                IconButton(
+                    onClick = onSkipForward,
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Icon(
+                        imageVector = StudioIcons.Forward10,
+                        contentDescription = "Forward 10 seconds",
+                        tint = TextPrimary,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+            }
+        }
+    }
+
+    // 2. Quick Listening Mode Switcher
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        PresetPill(
+            label = "Instruments",
+            selected = state.activePreset == MixPreset.INSTRUMENTS_ONLY,
+            accent = CyanInstrument,
+            onClick = { onSelectPreset(MixPreset.INSTRUMENTS_ONLY) },
+            modifier = Modifier.weight(1f)
+        )
+        PresetPill(
+            label = "Original",
+            selected = state.activePreset == MixPreset.ORIGINAL,
+            accent = EmeraldSuccess,
+            onClick = { onSelectPreset(MixPreset.ORIGINAL) },
+            modifier = Modifier.weight(1f)
+        )
+        PresetPill(
+            label = "Vocals Only",
+            selected = state.activePreset == MixPreset.VOCALS_ONLY,
+            accent = CoralVocal,
+            onClick = { onSelectPreset(MixPreset.VOCALS_ONLY) },
+            modifier = Modifier.weight(1f)
+        )
+    }
+
+    // 3. Individual Stem Faders
+    StemChannelCard(
+        title = "Instruments",
+        subtitle = "Drums, bass, guitars, synths & accompaniment",
+        icon = StudioIcons.Instruments,
+        accent = CyanInstrument,
+        accentContainer = CyanInstrumentDim,
+        volume = state.instrumentalVolume,
+        muted = state.instrumentalMuted,
+        onVolumeChange = onInstrumentalVolumeChange,
+        onToggleMute = onToggleInstrumentalMute
+    )
+
+    StemChannelCard(
+        title = "Vocals",
+        subtitle = "Lead vocals & center-panned voice",
+        icon = StudioIcons.Vocals,
+        accent = CoralVocal,
+        accentContainer = CoralVocalDim,
+        volume = state.vocalVolume,
+        muted = state.vocalMuted,
+        onVolumeChange = onVocalVolumeChange,
+        onToggleMute = onToggleVocalMute
+    )
+
+    // 4. Export Action
+    Button(
+        onClick = onExportInstrumental,
+        enabled = !state.isExporting,
+        shape = RoundedCornerShape(16.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = StudioSurfaceElevated,
+            contentColor = CyanInstrument
+        ),
+        border = BorderStroke(1.dp, CyanInstrument.copy(alpha = 0.5f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(54.dp)
+    ) {
+        if (state.isExporting) {
+            CircularProgressIndicator(
+                color = CyanInstrument,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Text("Exporting WAV...", style = MaterialTheme.typography.titleMedium)
+        } else {
+            Icon(
+                imageVector = StudioIcons.Download,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "Export Instrumental (.wav)",
+                style = MaterialTheme.typography.titleMedium
+            )
+        }
+    }
+}
+
+@Composable
+private fun WaveformScrubber(
+    peaks: List<Float>,
+    progressFraction: Float,
+    onSeekFraction: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val safePeaks = if (peaks.isEmpty()) List(64) { 0.2f } else peaks
+
+    Canvas(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(StudioSurfaceElevated)
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    val fraction = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    onSeekFraction(fraction)
+                }
+            }
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures { change, _ ->
+                    change.consume()
+                    val fraction = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    onSeekFraction(fraction)
+                }
+            }
+    ) {
+        val horizontalPadding = 12.dp.toPx()
+        val usableWidth = (size.width - horizontalPadding * 2).coerceAtLeast(1f)
+        val count = safePeaks.size
+        val slotWidth = usableWidth / count
+        val barWidth = (slotWidth * 0.62f).coerceAtLeast(2.dp.toPx())
+        val centerY = size.height / 2f
+        val maxBarHeight = size.height * 0.78f
+
+        for (i in 0 until count) {
+            val barFraction = i.toFloat() / count
+            val isPlayed = barFraction <= progressFraction
+            val barHeight = (safePeaks[i].coerceIn(0.08f, 1f) * maxBarHeight)
+            val left = horizontalPadding + i * slotWidth + (slotWidth - barWidth) / 2f
+            val top = centerY - barHeight / 2f
+
+            drawRoundRect(
+                color = if (isPlayed) CyanInstrument else TextMuted.copy(alpha = 0.45f),
+                topLeft = Offset(left, top),
+                size = Size(barWidth, barHeight),
+                cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
+            )
+        }
+
+        // Playhead indicator
+        val playheadX = horizontalPadding + progressFraction * usableWidth
+        drawLine(
+            color = TextPrimary,
+            start = Offset(playheadX, 6.dp.toPx()),
+            end = Offset(playheadX, size.height - 6.dp.toPx()),
+            strokeWidth = 2.dp.toPx()
+        )
+    }
+}
+
+@Composable
+private fun PresetPill(
+    label: String,
+    selected: Boolean,
+    accent: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        color = if (selected) accent.copy(alpha = 0.18f) else StudioSurface,
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) accent else StudioOutline
+        ),
+        modifier = modifier.height(44.dp)
+    ) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = if (selected) accent else TextSecondary,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun StemChannelCard(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    accent: Color,
+    accentContainer: Color,
+    volume: Float,
+    muted: Boolean,
+    onVolumeChange: (Float) -> Unit,
+    onToggleMute: () -> Unit
+) {
+    val effectivePercent = if (muted) 0 else (volume * 100).toInt()
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = StudioSurface),
+        border = BorderStroke(
+            1.dp,
+            if (!muted && volume > 0.05f) accent.copy(alpha = 0.4f) else StudioOutline
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(accentContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = "$effectivePercent%",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (effectivePercent > 0) accent else TextMuted,
+                    modifier = Modifier.padding(end = 6.dp)
+                )
+                IconButton(onClick = onToggleMute) {
+                    Icon(
+                        imageVector = if (muted || volume <= 0.01f) StudioIcons.VolumeOff else StudioIcons.VolumeOn,
+                        contentDescription = "Mute $title",
+                        tint = if (muted || volume <= 0.01f) TextMuted else accent
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Slider(
+                value = if (muted) 0f else volume,
+                onValueChange = onVolumeChange,
+                valueRange = 0f..1f,
+                colors = SliderDefaults.colors(
+                    thumbColor = accent,
+                    activeTrackColor = accent,
+                    inactiveTrackColor = StudioSurfaceElevated
+                )
+            )
+        }
+    }
+}
+
+@Composable
+private fun EngineSettingsSheetContent(
+    state: StemSoloUiState,
+    onSelectPreference: (EnginePreference) -> Unit,
+    onImportModel: () -> Unit,
+    onRemoveImportedModel: () -> Unit,
+    onReprocessTrack: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 32.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = "On-Device Separation Engine",
+            style = MaterialTheme.typography.titleLarge,
+            color = TextPrimary
+        )
+        Text(
+            text = "StemSolo includes a zero-download Spectral DSP isolator and supports loading custom TensorFlow Lite (.tflite) neural stem models on-device.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = TextSecondary
+        )
+
+        EngineOptionRow(
+            title = "Auto (Recommended)",
+            description = "Uses a .tflite neural model if loaded, otherwise runs built-in Spectral DSP.",
+            selected = state.enginePreference == EnginePreference.AUTO,
+            onClick = { onSelectPreference(EnginePreference.AUTO) }
+        )
+        EngineOptionRow(
+            title = "Spectral DSP (Built-in)",
+            description = "Fast STFT Mid/Side vocal suppression that preserves bass & stereo instruments.",
+            selected = state.enginePreference == EnginePreference.SPECTRAL_DSP,
+            onClick = { onSelectPreference(EnginePreference.SPECTRAL_DSP) }
+        )
+        EngineOptionRow(
+            title = "TensorFlow Lite AI Model",
+            description = state.availableModelName?.let { "Loaded: $it" }
+                ?: "No .tflite model loaded yet. Import one below or place in app/src/main/assets/.",
+            selected = state.enginePreference == EnginePreference.TFLITE_MODEL,
+            onClick = { onSelectPreference(EnginePreference.TFLITE_MODEL) }
+        )
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Button(
+                onClick = onImportModel,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = CyanInstrument,
+                    contentColor = Color(0xFF042F38)
+                ),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Import .tflite Model", fontWeight = FontWeight.Bold)
+            }
+            if (state.isImportedModel) {
+                OutlinedButton(
+                    onClick = onRemoveImportedModel,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, CoralVocal.copy(alpha = 0.6f))
+                ) {
+                    Text("Remove", color = CoralVocal)
+                }
+            }
+        }
+
+        if (state.stems != null) {
+            OutlinedButton(
+                onClick = onReprocessTrack,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, CyanInstrument.copy(alpha = 0.6f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Re-process Current Song with Selected Engine", color = CyanInstrument)
+            }
+        }
+    }
+}
+
+@Composable
+private fun EngineOptionRow(
+    title: String,
+    description: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = StudioSurfaceElevated,
+        border = BorderStroke(1.dp, if (selected) CyanInstrument else StudioOutline),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(12.dp)
+        ) {
+            RadioButton(selected = selected, onClick = onClick)
+            Spacer(modifier = Modifier.width(6.dp))
+            Column {
+                Text(text = title, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                Text(text = description, style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ErrorBanner(message: String, onDismiss: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = CoralVocalDim,
+        border = BorderStroke(1.dp, CoralVocal.copy(alpha = 0.6f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+        ) {
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextPrimary,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(onClick = onDismiss) {
+                Icon(
+                    imageVector = StudioIcons.Close,
+                    contentDescription = "Dismiss error",
+                    tint = CoralVocal,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+private fun formatTime(ms: Long): String {
+    val totalSeconds = (ms / 1000L).coerceAtLeast(0L)
+    val minutes = totalSeconds / 60L
+    val seconds = totalSeconds % 60L
+    return String.format("%d:%02d", minutes, seconds)
+}

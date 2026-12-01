@@ -1,0 +1,413 @@
+package com.stemsolo.app.ui
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.stemsolo.app.audio.AudioDecoder
+import com.stemsolo.app.audio.DecodedAudio
+import com.stemsolo.app.audio.EnginePreference
+import com.stemsolo.app.audio.MixPreset
+import com.stemsolo.app.audio.SeparatedStems
+import com.stemsolo.app.audio.SeparationProgress
+import com.stemsolo.app.audio.SeparationStage
+import com.stemsolo.app.audio.StemAudioPlayer
+import com.stemsolo.app.audio.WavFileWriter
+import com.stemsolo.app.ml.ModelRepository
+import com.stemsolo.app.ml.TFLiteModelSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class StemSoloUiState(
+    val isProcessing: Boolean = false,
+    val progress: SeparationProgress? = null,
+    val stems: SeparatedStems? = null,
+    val isPlaying: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val instrumentalVolume: Float = 1f,
+    val vocalVolume: Float = 0f,
+    val instrumentalMuted: Boolean = false,
+    val vocalMuted: Boolean = false,
+    val activePreset: MixPreset? = MixPreset.INSTRUMENTS_ONLY,
+    val availableModelName: String? = null,
+    val isImportedModel: Boolean = false,
+    val enginePreference: EnginePreference = EnginePreference.AUTO,
+    val isExporting: Boolean = false,
+    val errorMessage: String? = null,
+    val statusMessage: String? = null
+) {
+    val activeEngineLabel: String
+        get() = when {
+            enginePreference == EnginePreference.SPECTRAL_DSP -> "Spectral DSP"
+            availableModelName != null -> "AI Model (TFLite)"
+            else -> "Spectral DSP"
+        }
+}
+
+class StemSoloViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val decoder = AudioDecoder(application)
+    private val modelRepository = ModelRepository(application)
+    private val player = StemAudioPlayer()
+
+    private var cachedDecodedAudio: DecodedAudio? = null
+    private var separationJob: Job? = null
+
+    private val _uiState = MutableStateFlow(StemSoloUiState())
+    val uiState: StateFlow<StemSoloUiState> = _uiState.asStateFlow()
+
+    init {
+        refreshModelInfo()
+        viewModelScope.launch {
+            player.playbackState.collect { playback ->
+                _uiState.update { state ->
+                    state.copy(
+                        isPlaying = playback.isPlaying,
+                        positionMs = playback.positionMs,
+                        durationMs = if (playback.durationMs > 0) playback.durationMs else state.durationMs
+                    )
+                }
+            }
+        }
+    }
+
+    fun onAudioSelected(uri: Uri) {
+        separationJob?.cancel()
+        player.pause()
+
+        separationJob = viewModelScope.launch(Dispatchers.Default) {
+            _uiState.update {
+                it.copy(
+                    isProcessing = true,
+                    errorMessage = null,
+                    statusMessage = null,
+                    progress = SeparationProgress(
+                        stage = SeparationStage.DECODING,
+                        fraction = 0f,
+                        statusText = "Decoding audio track..."
+                    )
+                )
+            }
+
+            try {
+                val decoded = decoder.decode(uri) { decodeProgress ->
+                    _uiState.update {
+                        it.copy(
+                            progress = SeparationProgress(
+                                stage = SeparationStage.DECODING,
+                                fraction = decodeProgress * 0.35f,
+                                statusText = "Decoding audio (${(decodeProgress * 100).toInt()}%)..."
+                            )
+                        )
+                    }
+                }
+                cachedDecodedAudio = decoded
+                runSeparation(decoded)
+            } catch (_: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isProcessing = false,
+                        progress = null,
+                        statusMessage = "Separation cancelled."
+                    )
+                }
+            } catch (e: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isProcessing = false,
+                        progress = null,
+                        errorMessage = e.message ?: "Failed to process audio file."
+                    )
+                }
+            }
+        }
+    }
+
+    fun reprocessCurrentTrack() {
+        val decoded = cachedDecodedAudio ?: return
+        separationJob?.cancel()
+        player.pause()
+        separationJob = viewModelScope.launch(Dispatchers.Default) {
+            _uiState.update {
+                it.copy(
+                    isProcessing = true,
+                    errorMessage = null,
+                    progress = SeparationProgress(
+                        stage = SeparationStage.SEPARATING,
+                        fraction = 0.05f,
+                        statusText = "Re-separating track..."
+                    )
+                )
+            }
+            try {
+                runSeparation(decoded)
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(isProcessing = false, progress = null) }
+            } catch (e: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isProcessing = false,
+                        progress = null,
+                        errorMessage = e.message ?: "Failed to re-separate audio."
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun runSeparation(decoded: DecodedAudio) {
+        val engine = modelRepository.resolveEngine(_uiState.value.enginePreference)
+        val separated = engine.separate(decoded) { sepProgress ->
+            _uiState.update {
+                it.copy(
+                    progress = SeparationProgress(
+                        stage = SeparationStage.SEPARATING,
+                        fraction = 0.35f + sepProgress * 0.65f,
+                        statusText = "Isolating instruments via ${engine.name} (${(sepProgress * 100).toInt()}%)..."
+                    )
+                )
+            }
+        }
+
+        player.load(separated)
+        // Start directly in Instruments Only mode
+        applyGains(instVolume = 1f, vocalVolume = 0f, instMuted = false, vocalMuted = false)
+
+        _uiState.update {
+            it.copy(
+                isProcessing = false,
+                progress = null,
+                stems = separated,
+                durationMs = separated.durationMs,
+                positionMs = 0L,
+                instrumentalVolume = 1f,
+                vocalVolume = 0f,
+                instrumentalMuted = false,
+                vocalMuted = false,
+                activePreset = MixPreset.INSTRUMENTS_ONLY,
+                statusMessage = "Isolated instruments in ${formatElapsed(separated.processingTimeMs)}"
+            )
+        }
+    }
+
+    fun cancelSeparation() {
+        separationJob?.cancel()
+    }
+
+    fun togglePlayPause() {
+        player.togglePlayPause()
+    }
+
+    fun seekToFraction(fraction: Float) {
+        val duration = _uiState.value.durationMs
+        if (duration <= 0L) return
+        val targetMs = (fraction.coerceIn(0f, 1f) * duration).toLong()
+        player.seekToMs(targetMs)
+    }
+
+    fun skipByMs(deltaMs: Long) {
+        val target = (_uiState.value.positionMs + deltaMs).coerceIn(0L, _uiState.value.durationMs)
+        player.seekToMs(target)
+    }
+
+    fun selectPreset(preset: MixPreset) {
+        val (instVol, voxVol) = when (preset) {
+            MixPreset.INSTRUMENTS_ONLY -> 1f to 0f
+            MixPreset.ORIGINAL -> 1f to 1f
+            MixPreset.VOCALS_ONLY -> 0f to 1f
+        }
+        applyGains(instVol, voxVol, instMuted = false, vocalMuted = false)
+        _uiState.update {
+            it.copy(
+                instrumentalVolume = instVol,
+                vocalVolume = voxVol,
+                instrumentalMuted = false,
+                vocalMuted = false,
+                activePreset = preset
+            )
+        }
+    }
+
+    fun setInstrumentalVolume(volume: Float) {
+        val v = volume.coerceIn(0f, 1f)
+        val state = _uiState.value
+        val muted = false
+        applyGains(v, state.vocalVolume, muted, state.vocalMuted)
+        _uiState.update {
+            it.copy(
+                instrumentalVolume = v,
+                instrumentalMuted = muted,
+                activePreset = detectPreset(v, state.vocalVolume, muted, state.vocalMuted)
+            )
+        }
+    }
+
+    fun setVocalVolume(volume: Float) {
+        val v = volume.coerceIn(0f, 1f)
+        val state = _uiState.value
+        val muted = false
+        applyGains(state.instrumentalVolume, v, state.instrumentalMuted, muted)
+        _uiState.update {
+            it.copy(
+                vocalVolume = v,
+                vocalMuted = muted,
+                activePreset = detectPreset(state.instrumentalVolume, v, state.instrumentalMuted, muted)
+            )
+        }
+    }
+
+    fun toggleInstrumentalMute() {
+        val state = _uiState.value
+        val newMuted = !state.instrumentalMuted
+        applyGains(state.instrumentalVolume, state.vocalVolume, newMuted, state.vocalMuted)
+        _uiState.update {
+            it.copy(
+                instrumentalMuted = newMuted,
+                activePreset = detectPreset(state.instrumentalVolume, state.vocalVolume, newMuted, state.vocalMuted)
+            )
+        }
+    }
+
+    fun toggleVocalMute() {
+        val state = _uiState.value
+        val newMuted = !state.vocalMuted
+        applyGains(state.instrumentalVolume, state.vocalVolume, state.instrumentalMuted, newMuted)
+        _uiState.update {
+            it.copy(
+                vocalMuted = newMuted,
+                activePreset = detectPreset(state.instrumentalVolume, state.vocalVolume, state.instrumentalMuted, newMuted)
+            )
+        }
+    }
+
+    fun setEnginePreference(preference: EnginePreference) {
+        _uiState.update { it.copy(enginePreference = preference) }
+    }
+
+    fun onModelSelected(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val imported = modelRepository.importModel(uri)
+                refreshModelInfo()
+                _uiState.update {
+                    it.copy(
+                        enginePreference = EnginePreference.TFLITE_MODEL,
+                        statusMessage = "Loaded model: ${imported.displayName}"
+                    )
+                }
+            } catch (e: Throwable) {
+                _uiState.update {
+                    it.copy(errorMessage = e.message ?: "Failed to import .tflite model.")
+                }
+            }
+        }
+    }
+
+    fun removeImportedModel() {
+        viewModelScope.launch(Dispatchers.IO) {
+            modelRepository.clearImportedModel()
+            refreshModelInfo()
+            _uiState.update {
+                it.copy(
+                    enginePreference = EnginePreference.AUTO,
+                    statusMessage = "Removed imported model. Using built-in Spectral DSP."
+                )
+            }
+        }
+    }
+
+    fun exportInstrumental(destinationUri: Uri) {
+        val currentStems = _uiState.value.stems ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isExporting = true, errorMessage = null) }
+            try {
+                val contentResolver = getApplication<Application>().contentResolver
+                contentResolver.openOutputStream(destinationUri)?.use { out ->
+                    WavFileWriter.writeFromPcm16File(
+                        outputStream = out,
+                        pcm16File = currentStems.instrumentalFile,
+                        sampleRate = currentStems.sampleRate
+                    )
+                } ?: throw IllegalStateException("Could not open destination file for writing.")
+
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        statusMessage = "Instrumental WAV exported successfully!"
+                    )
+                }
+            } catch (e: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        errorMessage = e.message ?: "Failed to export instrumental WAV."
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearError() {
+        _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    fun clearStatus() {
+        _uiState.update { it.copy(statusMessage = null) }
+    }
+
+    fun suggestedExportFilename(): String {
+        val title = _uiState.value.stems?.title ?: "track"
+        val clean = title.replace(Regex("[^a-zA-Z0-9._ -]"), "").trim().ifEmpty { "track" }
+        return "${clean}_instrumental.wav"
+    }
+
+    private fun refreshModelInfo() {
+        val found = modelRepository.findAvailableModel()
+        _uiState.update {
+            it.copy(
+                availableModelName = found?.displayName,
+                isImportedModel = found is TFLiteModelSource.LocalFile
+            )
+        }
+    }
+
+    private fun applyGains(instVolume: Float, vocalVolume: Float, instMuted: Boolean, vocalMuted: Boolean) {
+        player.setGains(
+            instrumental = if (instMuted) 0f else instVolume,
+            vocal = if (vocalMuted) 0f else vocalVolume
+        )
+    }
+
+    private fun detectPreset(
+        instVol: Float,
+        voxVol: Float,
+        instMuted: Boolean,
+        voxMuted: Boolean
+    ): MixPreset? {
+        val effectiveInst = if (instMuted) 0f else instVol
+        val effectiveVox = if (voxMuted) 0f else voxVol
+        return when {
+            effectiveInst >= 0.95f && effectiveVox <= 0.05f -> MixPreset.INSTRUMENTS_ONLY
+            effectiveInst >= 0.95f && effectiveVox >= 0.95f -> MixPreset.ORIGINAL
+            effectiveInst <= 0.05f && effectiveVox >= 0.95f -> MixPreset.VOCALS_ONLY
+            else -> null
+        }
+    }
+
+    private fun formatElapsed(ms: Long): String {
+        return if (ms < 1000L) "${ms}ms" else String.format("%.1fs", ms / 1000.0)
+    }
+
+    override fun onCleared() {
+        separationJob?.cancel()
+        player.release()
+        super.onCleared()
+    }
+}
