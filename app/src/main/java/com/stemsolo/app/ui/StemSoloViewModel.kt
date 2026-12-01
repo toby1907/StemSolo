@@ -13,11 +13,12 @@ import com.stemsolo.app.audio.SavedTrack
 import com.stemsolo.app.audio.SeparatedStems
 import com.stemsolo.app.audio.SeparationProgress
 import com.stemsolo.app.audio.SeparationStage
-import com.stemsolo.app.audio.StemAudioPlayer
 import com.stemsolo.app.audio.TrackLibraryRepository
 import com.stemsolo.app.audio.WavFileWriter
 import com.stemsolo.app.ml.ModelRepository
 import com.stemsolo.app.ml.TFLiteModelSource
+import com.stemsolo.app.service.StemSessionHolder
+import com.stemsolo.app.service.StemSoloService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -64,24 +65,27 @@ data class StemSoloUiState(
 
 class StemSoloViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val decoder = AudioDecoder(application)
-    private val modelRepository = ModelRepository(application)
+    private val appContext = application.applicationContext
+    private val decoder = AudioDecoder(appContext)
+    private val modelRepository = ModelRepository(appContext)
     private val libraryRepository = TrackLibraryRepository(
-        libraryRoot = File(application.filesDir, "library"),
+        libraryRoot = File(appContext.filesDir, "library"),
         stemCodec = AacM4aCodec(bitRate = 160_000)
     )
-    private val playbackCacheDir = File(application.cacheDir, "active_playback")
-    private val player = StemAudioPlayer()
+    private val playbackCacheDir = File(appContext.cacheDir, "active_playback")
+    private val player = StemSessionHolder.player
 
     private var cachedDecodedAudio: DecodedAudio? = null
-    private var separationJob: Job? = null
 
     private val _uiState = MutableStateFlow(StemSoloUiState())
     val uiState: StateFlow<StemSoloUiState> = _uiState.asStateFlow()
 
     init {
+        StemSessionHolder.cancelSeparationCallback = { cancelSeparation() }
+        restoreFromActiveSession()
         refreshModelInfo()
         refreshLibrary()
+
         viewModelScope.launch {
             player.playbackState.collect { playback ->
                 _uiState.update { state ->
@@ -93,41 +97,75 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+
+        // Keep UI synced if background separation progresses or finishes while Activity was recreated
+        viewModelScope.launch {
+            StemSessionHolder.sessionState.collect { bg ->
+                _uiState.update { state ->
+                    state.copy(
+                        isProcessing = bg.isProcessing,
+                        progress = bg.progress,
+                        stems = bg.activeStems ?: state.stems,
+                        durationMs = bg.activeStems?.durationMs ?: state.durationMs
+                    )
+                }
+            }
+        }
+    }
+
+    private fun restoreFromActiveSession() {
+        val bg = StemSessionHolder.sessionState.value
+        val playback = player.playbackState.value
+        if (bg.activeStems != null || bg.isProcessing) {
+            _uiState.update {
+                it.copy(
+                    isProcessing = bg.isProcessing,
+                    progress = bg.progress,
+                    stems = bg.activeStems,
+                    isPlaying = playback.isPlaying,
+                    positionMs = playback.positionMs,
+                    durationMs = bg.activeStems?.durationMs ?: playback.durationMs
+                )
+            }
+        }
     }
 
     fun onAudioSelected(uri: Uri) {
-        separationJob?.cancel()
+        activeSeparationJob?.cancel()
         player.pause()
 
-        separationJob = viewModelScope.launch(Dispatchers.Default) {
+        activeSeparationJob = StemSessionHolder.workScope.launch(Dispatchers.Default) {
+            val initialProgress = SeparationProgress(
+                stage = SeparationStage.DECODING,
+                fraction = 0f,
+                statusText = "Decoding audio track..."
+            )
+            StemSessionHolder.updateProcessing(true, title = "Audio Track", progress = initialProgress)
+            StemSoloService.startOrSync(appContext)
+
             _uiState.update {
                 it.copy(
                     isProcessing = true,
                     errorMessage = null,
                     statusMessage = null,
-                    progress = SeparationProgress(
-                        stage = SeparationStage.DECODING,
-                        fraction = 0f,
-                        statusText = "Decoding audio track..."
-                    )
+                    progress = initialProgress
                 )
             }
 
             try {
                 val decoded = decoder.decode(uri) { decodeProgress ->
-                    _uiState.update {
-                        it.copy(
-                            progress = SeparationProgress(
-                                stage = SeparationStage.DECODING,
-                                fraction = decodeProgress * 0.30f,
-                                statusText = "Decoding audio (${(decodeProgress * 100).toInt()}%)..."
-                            )
-                        )
-                    }
+                    val p = SeparationProgress(
+                        stage = SeparationStage.DECODING,
+                        fraction = decodeProgress * 0.30f,
+                        statusText = "Decoding audio (${(decodeProgress * 100).toInt()}%)..."
+                    )
+                    StemSessionHolder.updateProcessing(true, progress = p)
                 }
+                StemSessionHolder.updateProcessing(true, title = decoded.title)
                 cachedDecodedAudio = decoded
                 runSeparation(decoded)
             } catch (_: CancellationException) {
+                StemSessionHolder.updateProcessing(false)
                 _uiState.update {
                     it.copy(
                         isProcessing = false,
@@ -136,6 +174,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
             } catch (e: Throwable) {
+                StemSessionHolder.updateProcessing(false)
                 _uiState.update {
                     it.copy(
                         isProcessing = false,
@@ -149,31 +188,26 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
 
     fun reprocessCurrentTrack() {
         val decoded = cachedDecodedAudio?.takeIf { it.pcmFile.exists() } ?: return
-        separationJob?.cancel()
+        activeSeparationJob?.cancel()
         player.pause()
-        separationJob = viewModelScope.launch(Dispatchers.Default) {
-            _uiState.update {
-                it.copy(
-                    isProcessing = true,
-                    errorMessage = null,
-                    progress = SeparationProgress(
-                        stage = SeparationStage.SEPARATING,
-                        fraction = 0.05f,
-                        statusText = "Re-separating track..."
-                    )
-                )
-            }
+        activeSeparationJob = StemSessionHolder.workScope.launch(Dispatchers.Default) {
+            val startProgress = SeparationProgress(
+                stage = SeparationStage.SEPARATING,
+                fraction = 0.05f,
+                statusText = "Re-separating track..."
+            )
+            StemSessionHolder.updateProcessing(true, title = decoded.title, progress = startProgress)
+            StemSoloService.startOrSync(appContext)
+            _uiState.update { it.copy(errorMessage = null) }
+
             try {
                 runSeparation(decoded)
             } catch (_: CancellationException) {
-                _uiState.update { it.copy(isProcessing = false, progress = null) }
+                StemSessionHolder.updateProcessing(false)
             } catch (e: Throwable) {
+                StemSessionHolder.updateProcessing(false)
                 _uiState.update {
-                    it.copy(
-                        isProcessing = false,
-                        progress = null,
-                        errorMessage = e.message ?: "Failed to re-separate audio."
-                    )
+                    it.copy(errorMessage = e.message ?: "Failed to re-separate audio.")
                 }
             }
         }
@@ -190,23 +224,21 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         player.pause()
         viewModelScope.launch(Dispatchers.IO) {
             if (track.isCompressed) {
-                _uiState.update {
-                    it.copy(
-                        isProcessing = true,
-                        errorMessage = null,
-                        progress = SeparationProgress(
-                            stage = SeparationStage.DECODING,
-                            fraction = 0.5f,
-                            statusText = "Loading '${track.title}' from library..."
-                        )
-                    )
-                }
+                val loadProg = SeparationProgress(
+                    stage = SeparationStage.DECODING,
+                    fraction = 0.5f,
+                    statusText = "Loading '${track.title}' from library..."
+                )
+                StemSessionHolder.updateProcessing(true, title = track.title, progress = loadProg)
+                _uiState.update { it.copy(errorMessage = null) }
             }
 
             try {
                 val playableStems = libraryRepository.prepareForPlayback(track, playbackCacheDir)
                 player.load(playableStems)
                 applyGains(instVolume = 1f, vocalVolume = 0f, instMuted = false, vocalMuted = false)
+                StemSessionHolder.updateProcessing(false)
+                StemSessionHolder.updateActiveStems(playableStems, mixLabel = "Instruments Only")
 
                 _uiState.update {
                     it.copy(
@@ -226,6 +258,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
             } catch (e: Throwable) {
+                StemSessionHolder.updateProcessing(false)
                 _uiState.update {
                     it.copy(
                         isProcessing = false,
@@ -243,6 +276,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
             if (isActive) {
                 player.pause()
                 playbackCacheDir.listFiles()?.forEach { it.delete() }
+                StemSessionHolder.updateActiveStems(null)
             }
             libraryRepository.delete(track.id)
             val updated = libraryRepository.listAll()
@@ -264,41 +298,35 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
     private suspend fun runSeparation(decoded: DecodedAudio) {
         val engine = modelRepository.resolveEngine(_uiState.value.enginePreference)
         val separated = engine.separate(decoded) { sepProgress ->
-            _uiState.update {
-                it.copy(
-                    progress = SeparationProgress(
-                        stage = SeparationStage.SEPARATING,
-                        fraction = 0.30f + sepProgress * 0.65f,
-                        statusText = "Isolating instruments via ${engine.name} (${(sepProgress * 100).toInt()}%)..."
-                    )
-                )
-            }
+            val p = SeparationProgress(
+                stage = SeparationStage.SEPARATING,
+                fraction = 0.30f + sepProgress * 0.65f,
+                statusText = "Isolating instruments via ${engine.name} (${(sepProgress * 100).toInt()}%)..."
+            )
+            StemSessionHolder.updateProcessing(true, title = decoded.title, progress = p)
         }
 
-        _uiState.update {
-            it.copy(
-                progress = SeparationProgress(
-                    stage = SeparationStage.FINALIZING,
-                    fraction = 0.96f,
-                    statusText = "Compressing & saving stems to library..."
-                )
+        StemSessionHolder.updateProcessing(
+            true,
+            title = decoded.title,
+            progress = SeparationProgress(
+                stage = SeparationStage.FINALIZING,
+                fraction = 0.95f,
+                statusText = "Compressing stems (0%)..."
             )
-        }
+        )
 
         val savedTrack = withContext(Dispatchers.IO) {
             libraryRepository.save(separated) { compProgress ->
-                _uiState.update {
-                    it.copy(
-                        progress = SeparationProgress(
-                            stage = SeparationStage.FINALIZING,
-                            fraction = 0.95f + compProgress * 0.05f,
-                            statusText = "Compressing stems (${(compProgress * 100).toInt()}%)..."
-                        )
-                    )
-                }
+                val p = SeparationProgress(
+                    stage = SeparationStage.FINALIZING,
+                    fraction = 0.95f + compProgress * 0.05f,
+                    statusText = "Compressing stems (${(compProgress * 100).toInt()}%)..."
+                )
+                StemSessionHolder.updateProcessing(true, title = decoded.title, progress = p)
             }
         }
-        // Keep the freshly separated PCM files warm in active_playback for instant playback
+
         val playableStems = withContext(Dispatchers.IO) {
             if (!savedTrack.isCompressed) {
                 savedTrack.toSeparatedStems()
@@ -328,6 +356,8 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
 
         player.load(playableStems)
         applyGains(instVolume = 1f, vocalVolume = 0f, instMuted = false, vocalMuted = false)
+        StemSessionHolder.updateActiveStems(playableStems, mixLabel = "Instruments Only")
+        StemSessionHolder.updateProcessing(false)
 
         _uiState.update {
             it.copy(
@@ -350,11 +380,15 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun cancelSeparation() {
-        separationJob?.cancel()
+        activeSeparationJob?.cancel()
     }
 
     fun togglePlayPause() {
+        val willPlay = !player.playbackState.value.isPlaying
         player.togglePlayPause()
+        if (willPlay && _uiState.value.stems != null) {
+            StemSoloService.startOrSync(appContext)
+        }
     }
 
     fun seekToFraction(fraction: Float) {
@@ -362,11 +396,13 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         if (duration <= 0L) return
         val targetMs = (fraction.coerceIn(0f, 1f) * duration).toLong()
         player.seekToMs(targetMs)
+        StemSessionHolder.notifySeeked()
     }
 
     fun skipByMs(deltaMs: Long) {
         val target = (_uiState.value.positionMs + deltaMs).coerceIn(0L, _uiState.value.durationMs)
         player.seekToMs(target)
+        StemSessionHolder.notifySeeked()
     }
 
     fun selectPreset(preset: MixPreset) {
@@ -376,6 +412,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
             MixPreset.VOCALS_ONLY -> 0f to 1f
         }
         applyGains(instVol, voxVol, instMuted = false, vocalMuted = false)
+        StemSessionHolder.updateMixLabel(mixLabelFor(instVol, voxVol, false, false, preset))
         _uiState.update {
             it.copy(
                 instrumentalVolume = instVol,
@@ -391,12 +428,14 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         val v = volume.coerceIn(0f, 1f)
         val state = _uiState.value
         val muted = false
+        val preset = detectPreset(v, state.vocalVolume, muted, state.vocalMuted)
         applyGains(v, state.vocalVolume, muted, state.vocalMuted)
+        StemSessionHolder.updateMixLabel(mixLabelFor(v, state.vocalVolume, muted, state.vocalMuted, preset))
         _uiState.update {
             it.copy(
                 instrumentalVolume = v,
                 instrumentalMuted = muted,
-                activePreset = detectPreset(v, state.vocalVolume, muted, state.vocalMuted)
+                activePreset = preset
             )
         }
     }
@@ -405,12 +444,14 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         val v = volume.coerceIn(0f, 1f)
         val state = _uiState.value
         val muted = false
+        val preset = detectPreset(state.instrumentalVolume, v, state.instrumentalMuted, muted)
         applyGains(state.instrumentalVolume, v, state.instrumentalMuted, muted)
+        StemSessionHolder.updateMixLabel(mixLabelFor(state.instrumentalVolume, v, state.instrumentalMuted, muted, preset))
         _uiState.update {
             it.copy(
                 vocalVolume = v,
                 vocalMuted = muted,
-                activePreset = detectPreset(state.instrumentalVolume, v, state.instrumentalMuted, muted)
+                activePreset = preset
             )
         }
     }
@@ -418,11 +459,13 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
     fun toggleInstrumentalMute() {
         val state = _uiState.value
         val newMuted = !state.instrumentalMuted
+        val preset = detectPreset(state.instrumentalVolume, state.vocalVolume, newMuted, state.vocalMuted)
         applyGains(state.instrumentalVolume, state.vocalVolume, newMuted, state.vocalMuted)
+        StemSessionHolder.updateMixLabel(mixLabelFor(state.instrumentalVolume, state.vocalVolume, newMuted, state.vocalMuted, preset))
         _uiState.update {
             it.copy(
                 instrumentalMuted = newMuted,
-                activePreset = detectPreset(state.instrumentalVolume, state.vocalVolume, newMuted, state.vocalMuted)
+                activePreset = preset
             )
         }
     }
@@ -430,11 +473,13 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
     fun toggleVocalMute() {
         val state = _uiState.value
         val newMuted = !state.vocalMuted
+        val preset = detectPreset(state.instrumentalVolume, state.vocalVolume, state.instrumentalMuted, newMuted)
         applyGains(state.instrumentalVolume, state.vocalVolume, state.instrumentalMuted, newMuted)
+        StemSessionHolder.updateMixLabel(mixLabelFor(state.instrumentalVolume, state.vocalVolume, state.instrumentalMuted, newMuted, preset))
         _uiState.update {
             it.copy(
                 vocalMuted = newMuted,
-                activePreset = detectPreset(state.instrumentalVolume, state.vocalVolume, state.instrumentalMuted, newMuted)
+                activePreset = preset
             )
         }
     }
@@ -480,7 +525,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(isExporting = true, errorMessage = null) }
             try {
-                val contentResolver = getApplication<Application>().contentResolver
+                val contentResolver = appContext.contentResolver
                 contentResolver.openOutputStream(destinationUri)?.use { out ->
                     WavFileWriter.writeFromPcm16File(
                         outputStream = out,
@@ -523,7 +568,12 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
     private fun refreshLibrary() {
         viewModelScope.launch(Dispatchers.IO) {
             val tracks = libraryRepository.listAll()
-            _uiState.update { it.copy(savedTracks = tracks) }
+            _uiState.update { state ->
+                val matchingId = state.activeTrackId ?: tracks.firstOrNull {
+                    it.title == state.stems?.title
+                }?.id
+                state.copy(savedTracks = tracks, activeTrackId = matchingId)
+            }
         }
     }
 
@@ -560,13 +610,31 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private fun mixLabelFor(
+        instVol: Float,
+        voxVol: Float,
+        instMuted: Boolean,
+        voxMuted: Boolean,
+        preset: MixPreset?
+    ): String {
+        return when (preset) {
+            MixPreset.INSTRUMENTS_ONLY -> "Instruments Only"
+            MixPreset.ORIGINAL -> "Original Mix"
+            MixPreset.VOCALS_ONLY -> "Vocals Only"
+            null -> {
+                val iPct = if (instMuted) 0 else (instVol * 100).toInt()
+                val vPct = if (voxMuted) 0 else (voxVol * 100).toInt()
+                "Mix: $iPct% Instruments • $vPct% Vocals"
+            }
+        }
+    }
+
     private fun formatElapsed(ms: Long): String {
         return if (ms < 1000L) "${ms}ms" else String.format("%.1fs", ms / 1000.0)
     }
 
-    override fun onCleared() {
-        separationJob?.cancel()
-        player.release()
-        super.onCleared()
+    companion object {
+        @Volatile
+        private var activeSeparationJob: Job? = null
     }
 }
