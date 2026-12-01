@@ -4,14 +4,17 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.stemsolo.app.audio.AacM4aCodec
 import com.stemsolo.app.audio.AudioDecoder
 import com.stemsolo.app.audio.DecodedAudio
 import com.stemsolo.app.audio.EnginePreference
 import com.stemsolo.app.audio.MixPreset
+import com.stemsolo.app.audio.SavedTrack
 import com.stemsolo.app.audio.SeparatedStems
 import com.stemsolo.app.audio.SeparationProgress
 import com.stemsolo.app.audio.SeparationStage
 import com.stemsolo.app.audio.StemAudioPlayer
+import com.stemsolo.app.audio.TrackLibraryRepository
 import com.stemsolo.app.audio.WavFileWriter
 import com.stemsolo.app.ml.ModelRepository
 import com.stemsolo.app.ml.TFLiteModelSource
@@ -23,11 +26,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 data class StemSoloUiState(
     val isProcessing: Boolean = false,
     val progress: SeparationProgress? = null,
     val stems: SeparatedStems? = null,
+    val activeTrackId: String? = null,
+    val savedTracks: List<SavedTrack> = emptyList(),
+    val canReprocessCurrentTrack: Boolean = false,
     val isPlaying: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
@@ -49,12 +57,20 @@ data class StemSoloUiState(
             availableModelName != null -> "AI Model (TFLite)"
             else -> "Spectral DSP"
         }
+
+    val totalLibraryBytes: Long
+        get() = savedTracks.sumOf { it.sizeBytes }
 }
 
 class StemSoloViewModel(application: Application) : AndroidViewModel(application) {
 
     private val decoder = AudioDecoder(application)
     private val modelRepository = ModelRepository(application)
+    private val libraryRepository = TrackLibraryRepository(
+        libraryRoot = File(application.filesDir, "library"),
+        stemCodec = AacM4aCodec(bitRate = 160_000)
+    )
+    private val playbackCacheDir = File(application.cacheDir, "active_playback")
     private val player = StemAudioPlayer()
 
     private var cachedDecodedAudio: DecodedAudio? = null
@@ -65,6 +81,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
 
     init {
         refreshModelInfo()
+        refreshLibrary()
         viewModelScope.launch {
             player.playbackState.collect { playback ->
                 _uiState.update { state ->
@@ -102,7 +119,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                         it.copy(
                             progress = SeparationProgress(
                                 stage = SeparationStage.DECODING,
-                                fraction = decodeProgress * 0.35f,
+                                fraction = decodeProgress * 0.30f,
                                 statusText = "Decoding audio (${(decodeProgress * 100).toInt()}%)..."
                             )
                         )
@@ -131,7 +148,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun reprocessCurrentTrack() {
-        val decoded = cachedDecodedAudio ?: return
+        val decoded = cachedDecodedAudio?.takeIf { it.pcmFile.exists() } ?: return
         separationJob?.cancel()
         player.pause()
         separationJob = viewModelScope.launch(Dispatchers.Default) {
@@ -162,6 +179,88 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun openSavedTrack(track: SavedTrack) {
+        if (_uiState.value.isProcessing) return
+        if (!track.instrumentalFile.exists() || !track.vocalsFile.exists()) {
+            _uiState.update { it.copy(errorMessage = "Saved audio files for '${track.title}' are missing.") }
+            refreshLibrary()
+            return
+        }
+
+        player.pause()
+        viewModelScope.launch(Dispatchers.IO) {
+            if (track.isCompressed) {
+                _uiState.update {
+                    it.copy(
+                        isProcessing = true,
+                        errorMessage = null,
+                        progress = SeparationProgress(
+                            stage = SeparationStage.DECODING,
+                            fraction = 0.5f,
+                            statusText = "Loading '${track.title}' from library..."
+                        )
+                    )
+                }
+            }
+
+            try {
+                val playableStems = libraryRepository.prepareForPlayback(track, playbackCacheDir)
+                player.load(playableStems)
+                applyGains(instVolume = 1f, vocalVolume = 0f, instMuted = false, vocalMuted = false)
+
+                _uiState.update {
+                    it.copy(
+                        isProcessing = false,
+                        progress = null,
+                        stems = playableStems,
+                        activeTrackId = track.id,
+                        canReprocessCurrentTrack = false,
+                        durationMs = playableStems.durationMs,
+                        positionMs = 0L,
+                        instrumentalVolume = 1f,
+                        vocalVolume = 0f,
+                        instrumentalMuted = false,
+                        vocalMuted = false,
+                        activePreset = MixPreset.INSTRUMENTS_ONLY,
+                        errorMessage = null
+                    )
+                }
+            } catch (e: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isProcessing = false,
+                        progress = null,
+                        errorMessage = e.message ?: "Failed to open saved track."
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteSavedTrack(track: SavedTrack) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val isActive = _uiState.value.activeTrackId == track.id
+            if (isActive) {
+                player.pause()
+                playbackCacheDir.listFiles()?.forEach { it.delete() }
+            }
+            libraryRepository.delete(track.id)
+            val updated = libraryRepository.listAll()
+            _uiState.update { state ->
+                state.copy(
+                    savedTracks = updated,
+                    stems = if (isActive) null else state.stems,
+                    activeTrackId = if (isActive) null else state.activeTrackId,
+                    canReprocessCurrentTrack = if (isActive) false else state.canReprocessCurrentTrack,
+                    isPlaying = if (isActive) false else state.isPlaying,
+                    positionMs = if (isActive) 0L else state.positionMs,
+                    durationMs = if (isActive) 0L else state.durationMs,
+                    statusMessage = "Deleted '${track.title}' from library"
+                )
+            }
+        }
+    }
+
     private suspend fun runSeparation(decoded: DecodedAudio) {
         val engine = modelRepository.resolveEngine(_uiState.value.enginePreference)
         val separated = engine.separate(decoded) { sepProgress ->
@@ -169,30 +268,83 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                 it.copy(
                     progress = SeparationProgress(
                         stage = SeparationStage.SEPARATING,
-                        fraction = 0.35f + sepProgress * 0.65f,
+                        fraction = 0.30f + sepProgress * 0.65f,
                         statusText = "Isolating instruments via ${engine.name} (${(sepProgress * 100).toInt()}%)..."
                     )
                 )
             }
         }
 
-        player.load(separated)
-        // Start directly in Instruments Only mode
+        _uiState.update {
+            it.copy(
+                progress = SeparationProgress(
+                    stage = SeparationStage.FINALIZING,
+                    fraction = 0.96f,
+                    statusText = "Compressing & saving stems to library..."
+                )
+            )
+        }
+
+        val savedTrack = withContext(Dispatchers.IO) {
+            libraryRepository.save(separated) { compProgress ->
+                _uiState.update {
+                    it.copy(
+                        progress = SeparationProgress(
+                            stage = SeparationStage.FINALIZING,
+                            fraction = 0.95f + compProgress * 0.05f,
+                            statusText = "Compressing stems (${(compProgress * 100).toInt()}%)..."
+                        )
+                    )
+                }
+            }
+        }
+        // Keep the freshly separated PCM files warm in active_playback for instant playback
+        val playableStems = withContext(Dispatchers.IO) {
+            if (!savedTrack.isCompressed) {
+                savedTrack.toSeparatedStems()
+            } else {
+                if (!playbackCacheDir.exists()) playbackCacheDir.mkdirs()
+                playbackCacheDir.listFiles()?.forEach { it.delete() }
+                val warmInst = File(playbackCacheDir, "${savedTrack.id}_inst.pcm")
+                val warmVox = File(playbackCacheDir, "${savedTrack.id}_vox.pcm")
+                if (!separated.instrumentalFile.renameTo(warmInst)) {
+                    separated.instrumentalFile.copyTo(warmInst, overwrite = true)
+                    separated.instrumentalFile.delete()
+                }
+                if (!separated.vocalsFile.renameTo(warmVox)) {
+                    separated.vocalsFile.copyTo(warmVox, overwrite = true)
+                    separated.vocalsFile.delete()
+                }
+                savedTrack.toSeparatedStems(
+                    playableInstrumentalFile = warmInst,
+                    playableVocalsFile = warmVox,
+                    playableFrameCount = separated.frameCount
+                )
+            }
+        }
+        val updatedLibrary = withContext(Dispatchers.IO) {
+            libraryRepository.listAll()
+        }
+
+        player.load(playableStems)
         applyGains(instVolume = 1f, vocalVolume = 0f, instMuted = false, vocalMuted = false)
 
         _uiState.update {
             it.copy(
                 isProcessing = false,
                 progress = null,
-                stems = separated,
-                durationMs = separated.durationMs,
+                stems = playableStems,
+                activeTrackId = savedTrack.id,
+                savedTracks = updatedLibrary,
+                canReprocessCurrentTrack = decoded.pcmFile.exists(),
+                durationMs = playableStems.durationMs,
                 positionMs = 0L,
                 instrumentalVolume = 1f,
                 vocalVolume = 0f,
                 instrumentalMuted = false,
                 vocalMuted = false,
                 activePreset = MixPreset.INSTRUMENTS_ONLY,
-                statusMessage = "Isolated instruments in ${formatElapsed(separated.processingTimeMs)}"
+                statusMessage = "Saved & isolated in ${formatElapsed(playableStems.processingTimeMs)}"
             )
         }
     }
@@ -366,6 +518,13 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         val title = _uiState.value.stems?.title ?: "track"
         val clean = title.replace(Regex("[^a-zA-Z0-9._ -]"), "").trim().ifEmpty { "track" }
         return "${clean}_instrumental.wav"
+    }
+
+    private fun refreshLibrary() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val tracks = libraryRepository.listAll()
+            _uiState.update { it.copy(savedTracks = tracks) }
+        }
     }
 
     private fun refreshModelInfo() {

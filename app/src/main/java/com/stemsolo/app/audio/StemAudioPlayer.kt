@@ -4,9 +4,9 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.RandomAccessFile
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -25,18 +26,33 @@ data class PlaybackState(
 )
 
 /**
- * Sample-accurate dual-stem audio player backed by Android AudioTrack.
+ * Sample-accurate dual-stem audio player backed by a single serialized Android AudioTrack.
  *
- * Streams directly from the two disk-backed 16-bit stereo PCM files in ~23 ms frames so memory
- * usage stays < 0.1 MB regardless of track length, while live mixing and seeking stay instant.
+ * - Uses a dedicated single-thread dispatcher so a previous AudioTrack is always released before
+ *   a new one can be created (preventing AudioFlinger status -12 track exhaustion).
+ * - Handles live scrubbing (`seekToMs`) in-place via an atomic seek request without tearing down
+ *   or recreating the AudioTrack, allowing silky-smooth 60fps waveform dragging.
  */
 class StemAudioPlayer {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val audioExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "StemSolo-AudioTrack").apply {
+            priority = Thread.MAX_PRIORITY
+            isDaemon = true
+        }
+    }
+    private val audioDispatcher = audioExecutor.asCoroutineDispatcher()
+    private val scope = CoroutineScope(SupervisorJob() + audioDispatcher)
 
+    @Volatile
     private var stems: SeparatedStems? = null
+
+    @Volatile
+    private var shouldPlay: Boolean = false
+
     private var playbackJob: Job? = null
     private val frameCursor = AtomicInteger(0)
+    private val pendingSeekFrame = AtomicInteger(NO_SEEK)
 
     @Volatile
     private var instGain: Float = 1f
@@ -51,6 +67,7 @@ class StemAudioPlayer {
         pause()
         stems = separatedStems
         frameCursor.set(0)
+        pendingSeekFrame.set(NO_SEEK)
         _playbackState.value = PlaybackState(
             isPlaying = false,
             positionMs = 0L,
@@ -65,19 +82,22 @@ class StemAudioPlayer {
 
     fun play() {
         val currentStems = stems ?: return
-        if (playbackJob?.isActive == true) return
+        if (shouldPlay && playbackJob?.isActive == true) return
 
         if (frameCursor.get() >= currentStems.frameCount - 1) {
             frameCursor.set(0)
         }
-
+        pendingSeekFrame.set(NO_SEEK)
+        shouldPlay = true
         _playbackState.value = _playbackState.value.copy(isPlaying = true)
+
         playbackJob = scope.launch {
             streamAudio(currentStems)
         }
     }
 
     fun pause() {
+        shouldPlay = false
         playbackJob?.cancel()
         playbackJob = null
         val currentStems = stems
@@ -93,33 +113,30 @@ class StemAudioPlayer {
     }
 
     fun togglePlayPause() {
-        if (_playbackState.value.isPlaying) pause() else play()
+        if (shouldPlay && _playbackState.value.isPlaying) pause() else play()
     }
 
+    /**
+     * Seeks without destroying or recreating the active AudioTrack, so dragging the waveform
+     * scrubber at 60fps never spawns extra AudioTrack instances.
+     */
     fun seekToMs(targetMs: Long) {
         val currentStems = stems ?: return
-        val wasPlaying = _playbackState.value.isPlaying
-        if (wasPlaying) {
-            playbackJob?.cancel()
-            playbackJob = null
-        }
-
         val clampedMs = targetMs.coerceIn(0L, currentStems.durationMs)
         val targetFrame = ((clampedMs * currentStems.sampleRate) / 1000L)
             .toInt()
             .coerceIn(0, (currentStems.frameCount - 1).coerceAtLeast(0))
-        frameCursor.set(targetFrame)
-        _playbackState.value = _playbackState.value.copy(positionMs = clampedMs)
 
-        if (wasPlaying) {
-            play()
-        }
+        frameCursor.set(targetFrame)
+        pendingSeekFrame.set(targetFrame)
+        _playbackState.value = _playbackState.value.copy(positionMs = clampedMs)
     }
 
     fun release() {
         pause()
         stems = null
         scope.cancel()
+        audioExecutor.shutdownNow()
     }
 
     private fun streamAudio(track: SeparatedStems) {
@@ -130,23 +147,29 @@ class StemAudioPlayer {
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4096)
 
-        val audioTrack = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                    .build()
-            )
-            .setBufferSizeInBytes(minBufBytes * 2)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
+        val audioTrack = try {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBufBytes * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        } catch (_: Throwable) {
+            shouldPlay = false
+            _playbackState.value = _playbackState.value.copy(isPlaying = false)
+            return
+        }
 
         val chunkFrames = 1024
         val instBytes = ByteArray(chunkFrames * PcmFileIo.BYTES_PER_FRAME)
@@ -167,9 +190,19 @@ class StemAudioPlayer {
             audioTrack.play()
             var lastUiUpdateMs = 0L
 
-            while (scope.isActive && playbackJob?.isActive == true) {
+            while (shouldPlay && scope.isActive) {
+                // Apply any in-place seek request immediately on the same AudioTrack
+                val seekFrame = pendingSeekFrame.getAndSet(NO_SEEK)
+                if (seekFrame >= 0) {
+                    val byteOffset = seekFrame.toLong() * PcmFileIo.BYTES_PER_FRAME
+                    instRaf.seek(byteOffset)
+                    voxRaf.seek(byteOffset)
+                    frameCursor.set(seekFrame)
+                }
+
                 val startFrame = frameCursor.get()
                 if (startFrame >= totalFrames) {
+                    shouldPlay = false
                     frameCursor.set(0)
                     _playbackState.value = _playbackState.value.copy(
                         isPlaying = false,
@@ -203,17 +236,20 @@ class StemAudioPlayer {
                 val written = audioTrack.write(outShorts, 0, validFrames * 2)
                 if (written < 0) break
 
-                val nextFrame = startFrame + validFrames
-                frameCursor.set(nextFrame)
+                // Only advance cursor if a newer seek didn't just jump us elsewhere
+                if (pendingSeekFrame.get() == NO_SEEK) {
+                    val nextFrame = startFrame + validFrames
+                    frameCursor.set(nextFrame)
 
-                val now = System.currentTimeMillis()
-                if (now - lastUiUpdateMs >= 80L) {
-                    lastUiUpdateMs = now
-                    val posMs = (nextFrame.toLong() * 1000L) / sampleRate
-                    _playbackState.value = _playbackState.value.copy(
-                        isPlaying = true,
-                        positionMs = posMs.coerceAtMost(track.durationMs)
-                    )
+                    val now = System.currentTimeMillis()
+                    if (now - lastUiUpdateMs >= 80L) {
+                        lastUiUpdateMs = now
+                        val posMs = (nextFrame.toLong() * 1000L) / sampleRate
+                        _playbackState.value = _playbackState.value.copy(
+                            isPlaying = true,
+                            positionMs = posMs.coerceAtMost(track.durationMs)
+                        )
+                    }
                 }
             }
         } finally {
@@ -236,5 +272,9 @@ class StemAudioPlayer {
             total += r
         }
         return total
+    }
+
+    companion object {
+        private const val NO_SEEK = -1
     }
 }

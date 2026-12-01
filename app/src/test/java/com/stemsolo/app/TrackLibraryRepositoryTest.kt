@@ -1,0 +1,157 @@
+package com.stemsolo.app
+
+import com.stemsolo.app.audio.PcmFileIo
+import com.stemsolo.app.audio.SeparatedStems
+import com.stemsolo.app.audio.StemAudioCodec
+import com.stemsolo.app.audio.TrackLibraryRepository
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
+
+class TrackLibraryRepositoryTest {
+
+    @Test
+    fun saveListReloadAndDeleteRoundTripsCleanly() {
+        val root = File(System.getProperty("java.io.tmpdir"), "stemsolo_lib_test_${System.currentTimeMillis()}").apply {
+            mkdirs()
+        }
+        val cacheDir = File(root, "cache").apply { mkdirs() }
+        val libDir = File(root, "library")
+        try {
+            val repo = TrackLibraryRepository(libDir)
+            assertTrue(repo.listAll().isEmpty())
+
+            val instPcm1 = floatArrayOf(0.1f, -0.1f, 0.4f, -0.4f, 0.8f, -0.8f)
+            val voxPcm1 = floatArrayOf(0.2f, 0.2f, -0.3f, -0.3f, 0.5f, 0.5f)
+            val fInst1 = File(cacheDir, "inst1.pcm").also { PcmFileIo.writeFloatArrayToFile(it, instPcm1) }
+            val fVox1 = File(cacheDir, "vox1.pcm").also { PcmFileIo.writeFloatArrayToFile(it, voxPcm1) }
+
+            val saved1 = repo.save(
+                SeparatedStems(
+                    title = "Carry Out (Timbaland) 🎵",
+                    sampleRate = 44100,
+                    frameCount = 3,
+                    durationMs = 215_000L,
+                    instrumentalFile = fInst1,
+                    vocalsFile = fVox1,
+                    waveformPeaks = listOf(0.2f, 0.6f, 0.9f),
+                    engineName = "spleeter_2stems_fp16.tflite • XNNPACK",
+                    isNeuralModel = true,
+                    processingTimeMs = 4200L
+                ),
+                createdAtMs = 1000L
+            )
+
+            val fInst2 = File(cacheDir, "inst2.pcm").also { PcmFileIo.writeFloatArrayToFile(it, instPcm1) }
+            val fVox2 = File(cacheDir, "vox2.pcm").also { PcmFileIo.writeFloatArrayToFile(it, voxPcm1) }
+            val saved2 = repo.save(
+                SeparatedStems(
+                    title = "Second Track",
+                    sampleRate = 48000,
+                    frameCount = 3,
+                    durationMs = 180_000L,
+                    instrumentalFile = fInst2,
+                    vocalsFile = fVox2,
+                    waveformPeaks = listOf(0.5f, 0.5f),
+                    engineName = "Spectral DSP (Built-in)",
+                    isNeuralModel = false,
+                    processingTimeMs = 900L
+                ),
+                createdAtMs = 2000L
+            )
+
+            val listed = repo.listAll()
+            assertEquals(2, listed.size)
+            assertEquals(saved2.id, listed[0].id)
+            assertEquals(saved1.id, listed[1].id)
+            assertFalse(listed[1].isCompressed)
+            assertEquals("Carry Out (Timbaland) 🎵", listed[1].title)
+
+            val reloaded = repo.prepareForPlayback(listed[1], File(root, "playback"))
+            val decodedInst = PcmFileIo.readFileToFloatArray(reloaded.instrumentalFile)
+            assertEquals(instPcm1.size, decodedInst.size)
+            for (i in instPcm1.indices) {
+                assertEquals(instPcm1[i], decodedInst[i], 1e-3f)
+            }
+
+            assertTrue(repo.delete(saved1.id))
+            assertFalse(saved1.instrumentalFile.exists())
+            assertEquals(1, repo.listAll().size)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun compressedCodecSavesSmallerFilesAndDecodesOnDemand() {
+        val root = File(System.getProperty("java.io.tmpdir"), "stemsolo_comp_test_${System.currentTimeMillis()}").apply {
+            mkdirs()
+        }
+        val cacheDir = File(root, "cache").apply { mkdirs() }
+        val playbackDir = File(root, "playback")
+        val libDir = File(root, "library")
+
+        val fakeCodec = object : StemAudioCodec {
+            override val fileExtension: String = "gzpcm"
+            override fun encodePcm16(
+                pcm16File: File,
+                sampleRate: Int,
+                outputFile: File,
+                onProgress: (Float) -> Unit
+            ) {
+                GZIPOutputStream(outputFile.outputStream()).use { gz ->
+                    pcm16File.inputStream().use { it.copyTo(gz) }
+                }
+                onProgress(1f)
+            }
+            override fun decodeToPcm16(encodedFile: File, outputPcm16File: File) {
+                GZIPInputStream(encodedFile.inputStream()).use { gz ->
+                    outputPcm16File.outputStream().use { gz.copyTo(it) }
+                }
+            }
+        }
+
+        try {
+            val repo = TrackLibraryRepository(libDir, stemCodec = fakeCodec)
+            val instPcm = FloatArray(4096 * 2) { i -> if (i % 2 == 0) 0.25f else -0.25f }
+            val voxPcm = FloatArray(4096 * 2) { 0.1f }
+            val fInst = File(cacheDir, "inst.pcm").also { PcmFileIo.writeFloatArrayToFile(it, instPcm) }
+            val fVox = File(cacheDir, "vox.pcm").also { PcmFileIo.writeFloatArrayToFile(it, voxPcm) }
+            val rawTotalBytes = fInst.length() + fVox.length()
+
+            val saved = repo.save(
+                SeparatedStems(
+                    title = "Compressed Song",
+                    sampleRate = 44100,
+                    frameCount = 4096,
+                    durationMs = 93L,
+                    instrumentalFile = fInst,
+                    vocalsFile = fVox,
+                    waveformPeaks = listOf(0.5f, 0.8f),
+                    engineName = "spleeter_2stems_fp16.tflite • XNNPACK",
+                    isNeuralModel = true,
+                    processingTimeMs = 1200L
+                )
+            )
+
+            assertTrue(saved.isCompressed)
+            assertTrue(saved.instrumentalFile.name.endsWith(".gzpcm"))
+            assertTrue("Compressed size (${saved.sizeBytes}) should be much smaller than raw ($rawTotalBytes)", saved.sizeBytes < rawTotalBytes / 4)
+
+            val loadedFromDisk = repo.listAll().single()
+            assertTrue(loadedFromDisk.isCompressed)
+
+            val playable = repo.prepareForPlayback(loadedFromDisk, playbackDir)
+            assertEquals(4096, playable.frameCount)
+            val decoded = PcmFileIo.readFileToFloatArray(playable.instrumentalFile)
+            assertEquals(0.25f, decoded[0], 1e-3f)
+            assertEquals(-0.25f, decoded[1], 1e-3f)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+}

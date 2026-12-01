@@ -53,10 +53,8 @@ dependencies {
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.kotlinx.coroutines.android)
 
-    // On-device TensorFlow Lite runtime + GPU delegate (falls back to XNNPACK CPU automatically)
+    // On-device TensorFlow Lite runtime (uses XNNPACK FP32 SIMD for clean studio audio fidelity)
     implementation(libs.tensorflow.lite)
-    implementation(libs.tensorflow.lite.gpu)
-    implementation(libs.tensorflow.lite.gpu.api)
     // Uncomment the line below ONLY if your .tflite model uses TF Select Ops (e.g., Spleeter STFT):
     // implementation("org.tensorflow:tensorflow-lite-select-tf-ops:2.16.1")
 

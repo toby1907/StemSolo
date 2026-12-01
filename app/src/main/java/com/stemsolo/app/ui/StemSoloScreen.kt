@@ -24,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -55,6 +56,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,8 +74,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.stemsolo.app.audio.EnginePreference
 import com.stemsolo.app.audio.MixPreset
+import com.stemsolo.app.audio.SavedTrack
 import com.stemsolo.app.audio.SeparatedStems
 import com.stemsolo.app.audio.SeparationProgress
+import kotlinx.coroutines.launch
 import com.stemsolo.app.ui.icons.StudioIcons
 import com.stemsolo.app.ui.theme.CoralVocal
 import com.stemsolo.app.ui.theme.CoralVocalDim
@@ -93,7 +97,10 @@ import com.stemsolo.app.ui.theme.TextSecondary
 fun StemSoloScreen(viewModel: StemSoloViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val scrollState = rememberScrollState()
+    val uiScope = rememberCoroutineScope()
     var showEngineSheet by remember { mutableStateOf(false) }
+    var trackPendingDelete by remember { mutableStateOf<SavedTrack?>(null) }
 
     val audioPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -201,7 +208,7 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
@@ -248,8 +255,51 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                 }
             }
 
+            if (state.savedTracks.isNotEmpty() && !state.isProcessing) {
+                SavedLibrarySection(
+                    tracks = state.savedTracks,
+                    activeTrackId = state.activeTrackId,
+                    totalBytes = state.totalLibraryBytes,
+                    onSelectTrack = { track ->
+                        viewModel.openSavedTrack(track)
+                        uiScope.launch { scrollState.animateScrollTo(0) }
+                    },
+                    onRequestDelete = { trackPendingDelete = it }
+                )
+            }
+
             Spacer(modifier = Modifier.height(16.dp))
         }
+    }
+
+    trackPendingDelete?.let { pending ->
+        AlertDialog(
+            onDismissRequest = { trackPendingDelete = null },
+            containerColor = StudioSurface,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            title = { Text("Delete Saved Song?") },
+            text = {
+                Text(
+                    "Remove \"${pending.title}\" from your local library? This frees ${formatBytes(pending.sizeBytes)} of storage."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.deleteSavedTrack(pending)
+                        trackPendingDelete = null
+                    }
+                ) {
+                    Text("Delete", color = CoralVocal, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { trackPendingDelete = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            }
+        )
     }
 
     if (showEngineSheet) {
@@ -954,7 +1004,7 @@ private fun EngineSettingsSheetContent(
             }
         }
 
-        if (state.stems != null) {
+        if (state.canReprocessCurrentTrack) {
             OutlinedButton(
                 onClick = onReprocessTrack,
                 shape = RoundedCornerShape(12.dp),
@@ -1023,6 +1073,116 @@ private fun ErrorBanner(message: String, onDismiss: () -> Unit) {
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun SavedLibrarySection(
+    tracks: List<SavedTrack>,
+    activeTrackId: String?,
+    totalBytes: Long,
+    onSelectTrack: (SavedTrack) -> Unit,
+    onRequestDelete: (SavedTrack) -> Unit
+) {
+    Column(
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp)
+        ) {
+            Icon(
+                imageVector = StudioIcons.Library,
+                contentDescription = null,
+                tint = CyanInstrument,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "Saved Library",
+                style = MaterialTheme.typography.titleMedium,
+                color = TextPrimary,
+                modifier = Modifier.weight(1f)
+            )
+            val trackLabel = if (tracks.size == 1) "1 song" else "${tracks.size} songs"
+            Text(
+                text = "$trackLabel • ${formatBytes(totalBytes)}",
+                style = MaterialTheme.typography.labelMedium,
+                color = TextSecondary
+            )
+        }
+
+        tracks.forEach { track ->
+            val isActive = track.id == activeTrackId
+            Surface(
+                onClick = { onSelectTrack(track) },
+                shape = RoundedCornerShape(16.dp),
+                color = if (isActive) StudioSurfaceElevated else StudioSurface,
+                border = BorderStroke(
+                    width = if (isActive) 1.5.dp else 1.dp,
+                    color = if (isActive) CyanInstrument.copy(alpha = 0.7f) else StudioOutline
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (isActive) CyanInstrumentDim else StudioSurfaceElevated),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (isActive) StudioIcons.Instruments else StudioIcons.MusicNote,
+                            contentDescription = null,
+                            tint = if (isActive) CyanInstrument else TextSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = track.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = if (isActive) CyanInstrument else TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "${formatTime(track.durationMs)} • ${formatBytes(track.sizeBytes)} • ${track.engineName}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(onClick = { onRequestDelete(track) }) {
+                        Icon(
+                            imageVector = StudioIcons.Trash,
+                            contentDescription = "Delete ${track.title}",
+                            tint = TextMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatBytes(bytes: Long): String {
+    val mb = bytes / (1024.0 * 1024.0)
+    return if (mb >= 1.0) {
+        String.format("%.1f MB", mb)
+    } else {
+        String.format("%.0f KB", (bytes / 1024.0).coerceAtLeast(1.0))
     }
 }
 

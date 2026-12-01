@@ -11,8 +11,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.tensorflow.lite.Interpreter
-import org.tensorflow.lite.gpu.CompatibilityList
-import org.tensorflow.lite.gpu.GpuDelegate
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
@@ -43,9 +41,9 @@ sealed class TFLiteModelSource {
 /**
  * High-speed, low-memory on-device TensorFlow Lite stem separation engine.
  *
- * Optimizations:
- * - **Hardware acceleration**: Tries TFLite GPU Delegate (FP16 sustained speed) with automatic
- *   fallback to XNNPACK multi-threaded CPU SIMD.
+ * Optimizations (preserving full FP32 audio fidelity):
+ * - **XNNPACK FP32 SIMD**: Multi-threaded ARM64 NEON acceleration without FP16 GPU activation loss
+ *   (Spleeter's unnormalized 4096-pt STFT magnitudes span >120 dB and need full FP32 activations).
  * - **Precomputed Float32 packed stereo FFT** ([FftPlan]): Computes Left + Right in 1 FFT pass
  *   and derives vocals as exact time-domain residual (`orig - inst`), cutting FFT count by 3x.
  * - **Parallel STFT / iSTFT**: Distributes each 512-frame spectrogram patch across CPU cores.
@@ -67,73 +65,35 @@ class TFLiteStemSeparatorEngine(
         SPECTROGRAM_4D          // [1, T, F, 2]
     }
 
-    private data class InterpreterSession(
-        val interpreter: Interpreter,
-        val gpuDelegate: GpuDelegate?,
-        val backendLabel: String
-    ) : AutoCloseable {
-        override fun close() {
-            try { interpreter.close() } catch (_: Exception) {}
-            try { gpuDelegate?.close() } catch (_: Exception) {}
-        }
-    }
-
     override suspend fun separate(
         audio: DecodedAudio,
         onProgress: (Float) -> Unit
     ): SeparatedStems {
         val startMs = System.currentTimeMillis()
         val modelBuffer = loadModelBuffer(modelSource)
+        val interpreter = createXnnpackInterpreter(modelBuffer)
 
-        createInterpreterSession(modelBuffer).use { session ->
-            val rawShape = session.interpreter.getInputTensor(0).shape()
+        try {
+            val rawShape = interpreter.getInputTensor(0).shape()
             val (layout, declaredChunkFrames) = resolveInputLayout(rawShape)
-            val engineLabel = "${modelSource.displayName} • ${session.backendLabel}"
+            val engineLabel = "${modelSource.displayName} • XNNPACK"
             return if (layout == TensorLayout.SPECTROGRAM_4D) {
-                separateSpectrogram4D(session.interpreter, rawShape, audio, engineLabel, startMs, onProgress)
+                separateSpectrogram4D(interpreter, rawShape, audio, engineLabel, startMs, onProgress)
             } else {
-                separateWaveform(session.interpreter, layout, declaredChunkFrames, audio, engineLabel, startMs, onProgress)
+                separateWaveform(interpreter, layout, declaredChunkFrames, audio, engineLabel, startMs, onProgress)
             }
+        } finally {
+            interpreter.close()
         }
     }
 
-    private fun createInterpreterSession(modelBuffer: MappedByteBuffer): InterpreterSession {
+    private fun createXnnpackInterpreter(modelBuffer: MappedByteBuffer): Interpreter {
         val threadCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-
-        // 1. Try GPU delegate first for 3x-8x faster U-Net Conv2D/Conv2DTranspose on Adreno/Mali GPUs
-        val gpuSupported = try {
-            CompatibilityList().use { it.isDelegateSupportedOnThisDevice }
-        } catch (_: Throwable) {
-            false
-        }
-
-        if (gpuSupported) {
-            var delegate: GpuDelegate? = null
-            try {
-                val gpuOpts = CompatibilityList().use { compat ->
-                    compat.bestOptionsForThisDevice.apply {
-                        setPrecisionLossAllowed(true)
-                        setInferencePreference(GpuDelegate.Options.INFERENCE_PREFERENCE_SUSTAINED_SPEED)
-                    }
-                }
-                delegate = GpuDelegate(gpuOpts)
-                val options = Interpreter.Options().apply {
-                    addDelegate(delegate)
-                    numThreads = threadCount
-                }
-                val interpreter = Interpreter(modelBuffer, options)
-                return InterpreterSession(interpreter, delegate, "GPU")
-            } catch (_: Throwable) {
-                try { delegate?.close() } catch (_: Exception) {}
-            }
-        }
-
-        // 2. Fallback: XNNPACK SIMD CPU acceleration
         val cpuOptions = Interpreter.Options().apply {
             numThreads = threadCount
             useXNNPACK = true
         }
-        val interpreter = try {
+        return try {
             Interpreter(modelBuffer, cpuOptions)
         } catch (e: Throwable) {
             val msg = e.message.orEmpty()
@@ -149,7 +109,6 @@ class TFLiteStemSeparatorEngine(
             }
             throw IllegalStateException("Failed to initialize TFLite model: ${e.message}", e)
         }
-        return InterpreterSession(interpreter, null, "XNNPACK")
     }
 
     /**

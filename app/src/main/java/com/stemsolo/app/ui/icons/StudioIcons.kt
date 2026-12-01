@@ -232,6 +232,43 @@ object StudioIcons {
         }
     }
 
+    val Trash: ImageVector by lazy {
+        icon("Trash") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4f, 6f); horizontalLineTo(20f)
+                moveTo(9f, 6f); verticalLineTo(4f); horizontalLineTo(15f); verticalLineTo(6f)
+                moveTo(6f, 6f); lineTo(7f, 19f); arcTo(1.5f, 1.5f, 0f, false, false, 8.5f, 20.5f)
+                horizontalLineTo(15.5f); arcTo(1.5f, 1.5f, 0f, false, false, 17f, 19f); lineTo(18f, 6f)
+                moveTo(10f, 10f); verticalLineTo(16.5f)
+                moveTo(14f, 10f); verticalLineTo(16.5f)
+            }
+        }
+    }
+
+    val Library: ImageVector by lazy {
+        icon("Library") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4f, 6f); horizontalLineTo(14f)
+                moveTo(4f, 11f); horizontalLineTo(14f)
+                moveTo(4f, 16f); horizontalLineTo(10f)
+                moveTo(16f, 16.5f); verticalLineTo(7f); lineTo(20f, 6f)
+                moveTo(14.5f, 16.5f)
+                arcTo(1.8f, 1.8f, 0f, true, true, 18.1f, 16.5f)
+                arcTo(1.8f, 1.8f, 0f, true, true, 14.5f, 16.5f)
+            }
+        }
+    }
+
     private inline fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector {
         return ImageVector.Builder(
             name = name,
