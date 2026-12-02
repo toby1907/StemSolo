@@ -188,39 +188,62 @@ class TrackLibraryRepository(
         }
     }
 
+    private val playbackCacheLock = Any()
+
     fun prepareForPlayback(track: SavedTrack, playbackCacheDir: File): SeparatedStems {
         if (!track.isCompressed) {
             return track.toSeparatedStems()
         }
         val codec = stemCodec ?: throw IllegalStateException("Audio codec unavailable for compressed track.")
-        if (!playbackCacheDir.exists()) playbackCacheDir.mkdirs()
+        return synchronized(playbackCacheLock) {
+            if (!playbackCacheDir.exists()) playbackCacheDir.mkdirs()
 
-        val cachedMap = LinkedHashMap<StemType, File>()
-        var needsDecode = false
-        for (type in track.stemFiles.keys) {
-            val cached = File(playbackCacheDir, "${track.id}_${type.key}.pcm")
-            cachedMap[type] = cached
-            if (!cached.isFile || cached.length() <= 0L) {
-                needsDecode = true
+            val cachedMap = LinkedHashMap<StemType, File>()
+            var needsDecode = false
+            for (type in track.stemFiles.keys) {
+                val cached = File(playbackCacheDir, "${track.id}_${type.key}.pcm")
+                cachedMap[type] = cached
+                if (!cached.isFile || cached.length() <= 0L) {
+                    needsDecode = true
+                }
             }
-        }
 
-        if (needsDecode) {
-            playbackCacheDir.listFiles()?.forEach { it.delete() }
-            for ((type, encodedFile) in track.stemFiles) {
-                val dstPcm = cachedMap[type]!!
-                codec.decodeToPcm16(encodedFile, dstPcm)
+            if (needsDecode) {
+                // Decode new track atomically via .tmp files first so concurrent playback never sees missing files
+                for ((type, encodedFile) in track.stemFiles) {
+                    val dstPcm = cachedMap[type]!!
+                    if (dstPcm.isFile && dstPcm.length() > 0L) continue
+                    val tmpPcm = File(playbackCacheDir, "${track.id}_${type.key}.pcm.tmp")
+                    try {
+                        codec.decodeToPcm16(encodedFile, tmpPcm)
+                        if (dstPcm.exists()) dstPcm.delete()
+                        if (!tmpPcm.renameTo(dstPcm)) {
+                            copyFile(tmpPcm, dstPcm)
+                            tmpPcm.delete()
+                        }
+                    } catch (e: Throwable) {
+                        tmpPcm.delete()
+                        throw e
+                    }
+                }
+                // Only prune stale cache files belonging to OTHER tracks after the new track is fully ready
+                val keepNames = cachedMap.values.map { it.name }.toSet()
+                playbackCacheDir.listFiles()?.forEach { f ->
+                    if (f.name !in keepNames) {
+                        f.delete()
+                    }
+                }
             }
+
+            val decodedFrames = cachedMap.values
+                .minOfOrNull { (it.length() / PcmFileIo.BYTES_PER_FRAME).toInt() }
+                ?.coerceAtLeast(1) ?: 1
+
+            track.toSeparatedStems(
+                playableStemFiles = cachedMap,
+                playableFrameCount = decodedFrames
+            )
         }
-
-        val decodedFrames = cachedMap.values
-            .minOfOrNull { (it.length() / PcmFileIo.BYTES_PER_FRAME).toInt() }
-            ?.coerceAtLeast(1) ?: 1
-
-        return track.toSeparatedStems(
-            playableStemFiles = cachedMap,
-            playableFrameCount = decodedFrames
-        )
     }
 
     fun listAll(): List<SavedTrack> {

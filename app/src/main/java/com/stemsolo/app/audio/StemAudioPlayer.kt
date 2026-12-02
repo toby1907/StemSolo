@@ -124,6 +124,9 @@ class StemAudioPlayer {
     @Volatile
     var onTrackCompleted: (() -> Unit)? = null
 
+    @Volatile
+    var onMissingCacheFiles: (() -> Unit)? = null
+
     private val _playbackState = MutableStateFlow(PlaybackState())
     val playbackState: StateFlow<PlaybackState> = _playbackState.asStateFlow()
 
@@ -143,6 +146,12 @@ class StemAudioPlayer {
     }
 
     fun currentFrame(): Int = frameCursor.get()
+
+    fun hasPlayableFiles(): Boolean {
+        val current = stems ?: return false
+        return current.stemFiles.values.isNotEmpty() &&
+            current.stemFiles.values.all { it.isFile && it.length() > 0L }
+    }
 
     fun setVocalTake(take: VocalTakeTrack?) {
         vocalTake = take
@@ -359,6 +368,17 @@ class StemAudioPlayer {
             val initialByteOffset = frameCursor.get().toLong() * PcmFileIo.BYTES_PER_FRAME
             for (s in 0 until stemCount) {
                 val file = track.stemFiles[orderedTypes[s]] ?: continue
+                if (!file.isFile || file.length() <= 0L) {
+                    shouldPlay = false
+                    _playbackState.value = _playbackState.value.copy(
+                        isPlaying = false,
+                        stemLevels = emptyMap(),
+                        masterLevel = 0f,
+                        vocalTakeLevel = 0f
+                    )
+                    onMissingCacheFiles?.invoke()
+                    return
+                }
                 val raf = RandomAccessFile(file, "r")
                 raf.seek(initialByteOffset.coerceAtMost(raf.length()))
                 rafs[s] = raf
@@ -634,6 +654,17 @@ class StemAudioPlayer {
                         )
                     }
                 }
+            }
+        } catch (_: Throwable) {
+            shouldPlay = false
+            _playbackState.value = _playbackState.value.copy(
+                isPlaying = false,
+                stemLevels = emptyMap(),
+                masterLevel = 0f,
+                vocalTakeLevel = 0f
+            )
+            if (!hasPlayableFiles()) {
+                onMissingCacheFiles?.invoke()
             }
         } finally {
             try { takeRaf?.close() } catch (_: Exception) {}

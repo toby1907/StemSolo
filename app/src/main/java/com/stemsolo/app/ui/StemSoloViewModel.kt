@@ -212,6 +212,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         }
         player.setRepeatSingleTrack(_uiState.value.repeatMode == RepeatMode.ONE)
         player.onTrackCompleted = { handleTrackCompleted() }
+        player.onMissingCacheFiles = { recoverActiveTrackFromLibrary(autoPlay = true) }
         restoreFromActiveSession()
         refreshModelInfo()
         refreshLibrary()
@@ -753,10 +754,24 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
             return
         }
         val willPlay = !player.playbackState.value.isPlaying
+        if (willPlay && !player.hasPlayableFiles()) {
+            recoverActiveTrackFromLibrary(autoPlay = true)
+            return
+        }
         player.togglePlayPause()
         if (willPlay && _uiState.value.stems != null) {
             StemSoloService.startOrSync(appContext)
         }
+    }
+
+    private fun recoverActiveTrackFromLibrary(autoPlay: Boolean) {
+        val state = _uiState.value
+        if (state.isProcessing) return
+        val activeId = state.activeTrackId
+        val target = state.savedTracks.firstOrNull { it.id == activeId }
+            ?: state.savedTracks.firstOrNull { it.title == state.stems?.title }
+            ?: return
+        openSavedTrack(target, autoPlay = autoPlay, preservePreset = true)
     }
 
     fun startVocalRecording() {
