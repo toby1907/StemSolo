@@ -21,6 +21,8 @@ enum class VocalFxPreset(
     val defaultReverb: Float,
     val defaultClarity: Float,
     val defaultCompression: Float,
+    val defaultDeEsser: Float,
+    val defaultDoubler: Float,
     val roomSize: Float,
     val damping: Float,
     val preDelayMs: Float,
@@ -33,10 +35,12 @@ enum class VocalFxPreset(
 ) {
     STUDIO_POP(
         label = "Studio Pop",
-        subtitle = "Crisp presence, smooth compression & silky plate reverb",
+        subtitle = "Crisp presence, de-esser, doubler & silky plate reverb",
         defaultReverb = 0.24f,
         defaultClarity = 0.72f,
         defaultCompression = 0.70f,
+        defaultDeEsser = 0.55f,
+        defaultDoubler = 0.26f,
         roomSize = 0.62f,
         damping = 0.45f,
         preDelayMs = 24f,
@@ -49,10 +53,12 @@ enum class VocalFxPreset(
     ),
     WARM_RNB(
         label = "Warm R&B",
-        subtitle = "Velvety warmth, lush hall space & glued dynamics",
+        subtitle = "Velvety warmth, wide stereo double & lush hall space",
         defaultReverb = 0.34f,
         defaultClarity = 0.58f,
         defaultCompression = 0.78f,
+        defaultDeEsser = 0.50f,
+        defaultDoubler = 0.34f,
         roomSize = 0.74f,
         damping = 0.36f,
         preDelayMs = 30f,
@@ -65,10 +71,12 @@ enum class VocalFxPreset(
     ),
     ARENA_LIVE(
         label = "Arena Hall",
-        subtitle = "Wide stadium tail with bright vocal sheen",
+        subtitle = "Wide stadium tail with big chorus doubler & sheen",
         defaultReverb = 0.44f,
         defaultClarity = 0.78f,
         defaultCompression = 0.72f,
+        defaultDeEsser = 0.60f,
+        defaultDoubler = 0.40f,
         roomSize = 0.84f,
         damping = 0.28f,
         preDelayMs = 38f,
@@ -81,10 +89,12 @@ enum class VocalFxPreset(
     ),
     CRISP_TIGHT(
         label = "Tight Booth",
-        subtitle = "Punchy, forward vocal with tight studio room",
+        subtitle = "Punchy, smooth de-essed vocal with tight studio room",
         defaultReverb = 0.10f,
         defaultClarity = 0.82f,
         defaultCompression = 0.84f,
+        defaultDeEsser = 0.65f,
+        defaultDoubler = 0.10f,
         roomSize = 0.34f,
         damping = 0.65f,
         preDelayMs = 12f,
@@ -101,6 +111,8 @@ enum class VocalFxPreset(
         defaultReverb = 0f,
         defaultClarity = 0f,
         defaultCompression = 0f,
+        defaultDeEsser = 0f,
+        defaultDoubler = 0f,
         roomSize = 0f,
         damping = 0.5f,
         preDelayMs = 0f,
@@ -121,6 +133,8 @@ data class VocalFxSettings(
     val reverbMix: Float = VocalFxPreset.STUDIO_POP.defaultReverb,
     val clarity: Float = VocalFxPreset.STUDIO_POP.defaultClarity,
     val compression: Float = VocalFxPreset.STUDIO_POP.defaultCompression,
+    val deEsser: Float = VocalFxPreset.STUDIO_POP.defaultDeEsser,
+    val doubler: Float = VocalFxPreset.STUDIO_POP.defaultDoubler,
     val mixGlueEnabled: Boolean = true
 ) {
     val isBypassed: Boolean
@@ -133,6 +147,8 @@ data class VocalFxSettings(
                 reverbMix = preset.defaultReverb,
                 clarity = preset.defaultClarity,
                 compression = preset.defaultCompression,
+                deEsser = preset.defaultDeEsser,
+                doubler = preset.defaultDoubler,
                 mixGlueEnabled = mixGlueEnabled
             )
         }
@@ -165,20 +181,25 @@ class VocalFxProcessor(private val sampleRate: Int) {
     private val mudBand = BiquadFilter()
     private val presenceBand = BiquadFilter()
     private val airShelf = BiquadFilter()
+    private val deEssBand = BiquadFilter()
 
     // Reverb return high-pass filters so reverb tail never muddies the low end
     private val revHpfL = BiquadFilter()
     private val revHpfR = BiquadFilter()
 
-    // Envelope states for noise gate, compressor, and sidechain mix-glue ducking
+    // Envelope states for noise gate, de-esser, compressor, and sidechain mix-glue ducking
     private var gateEnv = 0f
     private var gateGain = 1f
+    private var sibEnv = 0f
+    private var broadEnv = 0f
     private var compEnv = 0f
     private var duckEnv = 0f
 
     private val gateAttackCoeff = timeToCoeff(0.004f, sampleRate)
     private val gateReleaseCoeff = timeToCoeff(0.110f, sampleRate)
     private val gateSmoothCoeff = timeToCoeff(0.025f, sampleRate)
+    private val sibAttackCoeff = timeToCoeff(0.0015f, sampleRate)
+    private val sibReleaseCoeff = timeToCoeff(0.042f, sampleRate)
     private val compAttackCoeff = timeToCoeff(0.008f, sampleRate)
     private val compReleaseCoeff = timeToCoeff(0.120f, sampleRate)
     private val duckAttackCoeff = timeToCoeff(0.015f, sampleRate)
@@ -196,6 +217,22 @@ class VocalFxProcessor(private val sampleRate: Int) {
     private val combsR = Array(4) { i -> CombFilter(scaleDelay(COMB_DELAYS_44K[i] + STEREO_SPREAD, sampleRate)) }
     private val allpassesL = Array(2) { i -> AllpassFilter(scaleDelay(ALLPASS_DELAYS_44K[i], sampleRate)) }
     private val allpassesR = Array(2) { i -> AllpassFilter(scaleDelay(ALLPASS_DELAYS_44K[i] + STEREO_SPREAD, sampleRate)) }
+
+    // Stereo LFO-modulated Vocal Doubler delay ring (up to 45 ms) + 1-pole warmth low-pass
+    private val doublerBufSize = ((sampleRate * 0.050f).toInt()).coerceAtLeast(256)
+    private val doublerBuf = FloatArray(doublerBufSize)
+    private var doublerWritePos = 0
+    private var doublerPhaseL = 0.0
+    private var doublerPhaseR = PI * 0.5
+    private val doublerIncL = (2.0 * PI * 0.42) / sampleRate.coerceAtLeast(8000)
+    private val doublerIncR = (2.0 * PI * 0.57) / sampleRate.coerceAtLeast(8000)
+    private val doublerBaseSamplesL = (sampleRate * 0.014f)
+    private val doublerBaseSamplesR = (sampleRate * 0.021f)
+    private val doublerDepthSamplesL = (sampleRate * 0.0022f)
+    private val doublerDepthSamplesR = (sampleRate * 0.0026f)
+    private var doublerLpL = 0f
+    private var doublerLpR = 0f
+    private val doublerLpAlpha = (1f - exp(-2.0 * PI * 5200.0 / sampleRate.coerceAtLeast(8000)).toFloat()).coerceIn(0.05f, 0.95f)
 
     // Tiny Haas-free stereo sheen micro-delay (11 ms) blended lightly with wet path for studio polish
     private val microWidthDelay = FloatArray(scaleDelay(480, sampleRate))
@@ -226,12 +263,13 @@ class VocalFxProcessor(private val sampleRate: Int) {
         // 1. Sub-rumble HPF at 95 Hz
         hpf.setHighPass(sr, freq = 95f, q = 0.707f)
 
-        // 2. Studio 4-band vocal EQ scaled by clarity
+        // 2. Studio 4-band vocal EQ scaled by clarity + 6.8 kHz De-Esser detector band
         val clarityScale = settings.clarity.coerceIn(0f, 1.25f)
         warmBand.setPeaking(sr, freq = 190f, q = 1.0f, gainDb = p.warmLowDb * (0.4f + 0.6f * clarityScale))
         mudBand.setPeaking(sr, freq = 285f, q = 1.25f, gainDb = p.mudCutDb * clarityScale)
         presenceBand.setPeaking(sr, freq = 3500f, q = 1.05f, gainDb = p.presenceDb * clarityScale)
         airShelf.setHighShelf(sr, freq = 9500f, gainDb = p.airDb * clarityScale)
+        deEssBand.setBandPass(sr, freq = 6800f, q = 1.35f)
 
         // 3. Reverb return HPF at 240 Hz (keeps reverb tail airy and out of bass/kick)
         revHpfL.setHighPass(sr, freq = 240f, q = 0.707f)
@@ -255,14 +293,23 @@ class VocalFxProcessor(private val sampleRate: Int) {
         mudBand.reset()
         presenceBand.reset()
         airShelf.reset()
+        deEssBand.reset()
         revHpfL.reset()
         revHpfR.reset()
         gateEnv = 0f
         gateGain = 1f
+        sibEnv = 0f
+        broadEnv = 0f
         compEnv = 0f
         duckEnv = 0f
         preDelayBuf.fill(0f)
         preDelayPos = 0
+        doublerBuf.fill(0f)
+        doublerWritePos = 0
+        doublerPhaseL = 0.0
+        doublerPhaseR = PI * 0.5
+        doublerLpL = 0f
+        doublerLpR = 0f
         microWidthDelay.fill(0f)
         microWidthPos = 0
         combsL.forEach { it.reset() }
@@ -313,6 +360,26 @@ class VocalFxProcessor(private val sampleRate: Int) {
         x = mudBand.process(x)
         x = presenceBand.process(x)
         x = airShelf.process(x)
+
+        // 3b. Split-Band Studio De-Esser (dynamically tames harsh 6.8 kHz "S/T" bursts only)
+        val deEssAmt = settings.deEsser.coerceIn(0f, 1f)
+        if (deEssAmt > 0.01f) {
+            val sib = deEssBand.process(x)
+            val absSib = abs(sib)
+            val absBroad = abs(x)
+            val sCoeff = if (absSib > sibEnv) sibAttackCoeff else sibReleaseCoeff
+            sibEnv = sCoeff * sibEnv + (1f - sCoeff) * absSib
+            val bCoeff = if (absBroad > broadEnv) sibAttackCoeff else sibReleaseCoeff
+            broadEnv = bCoeff * broadEnv + (1f - bCoeff) * absBroad
+
+            // Engage when high-frequency sibilance rises above both absolute floor and broadband ratio
+            val relThresh = max(0.022f, broadEnv * 0.32f)
+            if (sibEnv > relThresh) {
+                val excess = ((sibEnv - relThresh) / (sibEnv + 1e-5f)).coerceIn(0f, 1f)
+                val reduction = (excess * deEssAmt * 0.88f).coerceIn(0f, 0.85f)
+                x -= sib * reduction
+            }
+        }
 
         // 4. Optical-style Vocal Compressor + Automatic Makeup Gain
         val compAmount = settings.compression.coerceIn(0f, 1f)
@@ -365,6 +432,29 @@ class VocalFxProcessor(private val sampleRate: Int) {
         wetL = revHpfL.process(wetL)
         wetR = revHpfR.process(wetR)
 
+        // 5b. Stereo LFO-Modulated Vocal Doubler (lush pop/R&B chorus thickness)
+        doublerBuf[doublerWritePos] = dryVocal
+        val doublerAmt = settings.doubler.coerceIn(0f, 1f)
+        var dblL = 0f
+        var dblR = 0f
+        if (doublerAmt > 0.01f) {
+            val delayL = doublerBaseSamplesL + (sin(doublerPhaseL) * doublerDepthSamplesL).toFloat()
+            val delayR = doublerBaseSamplesR + (sin(doublerPhaseR) * doublerDepthSamplesR).toFloat()
+            val rawDblL = readDoublerInterpolated(delayL)
+            val rawDblR = readDoublerInterpolated(delayR)
+            // Gentle 5.2 kHz warmth low-pass on doubled side voices keeps center vocal crisp
+            doublerLpL += doublerLpAlpha * (rawDblL - doublerLpL)
+            doublerLpR += doublerLpAlpha * (rawDblR - doublerLpR)
+            dblL = doublerLpL * (doublerAmt * 0.44f)
+            dblR = doublerLpR * (doublerAmt * 0.44f)
+        }
+        doublerWritePos++
+        if (doublerWritePos >= doublerBufSize) doublerWritePos = 0
+        doublerPhaseL += doublerIncL
+        if (doublerPhaseL >= 2.0 * PI) doublerPhaseL -= 2.0 * PI
+        doublerPhaseR += doublerIncR
+        if (doublerPhaseR >= 2.0 * PI) doublerPhaseR -= 2.0 * PI
+
         // Subtle micro stereo sheen on the wet send so vocal feels studio-wide without phasey flanging
         val delayedSide = microWidthDelay[microWidthPos]
         microWidthDelay[microWidthPos] = dryVocal
@@ -373,8 +463,8 @@ class VocalFxProcessor(private val sampleRate: Int) {
 
         val dryMix = 1f - reverbMix * 0.25f
         val wetGain = reverbMix * 1.15f
-        outL = dryVocal * dryMix + wetL * wetGain + delayedSide * subtleSpace
-        outR = dryVocal * dryMix + wetR * wetGain - delayedSide * subtleSpace
+        outL = dryVocal * dryMix + dblL + wetL * wetGain + delayedSide * subtleSpace
+        outR = dryVocal * dryMix + dblR + wetR * wetGain - delayedSide * subtleSpace
 
         // 6. Sidechain Mix Glue envelope (smoothly carves ~1.8 dB pocket in backing while singing)
         if (settings.mixGlueEnabled) {
@@ -386,6 +476,15 @@ class VocalFxProcessor(private val sampleRate: Int) {
         } else {
             backingDuckGain = 1f
         }
+    }
+
+    private fun readDoublerInterpolated(delaySamples: Float): Float {
+        var readPos = doublerWritePos - delaySamples
+        while (readPos < 0f) readPos += doublerBufSize
+        val idx0 = readPos.toInt() % doublerBufSize
+        val idx1 = (idx0 + 1) % doublerBufSize
+        val frac = readPos - readPos.toInt()
+        return doublerBuf[idx0] * (1f - frac) + doublerBuf[idx1] * frac
     }
 
     private class BiquadFilter {
@@ -417,6 +516,18 @@ class VocalFxProcessor(private val sampleRate: Int) {
             b0 = (((1.0 + cosW) * 0.5) / a0).toFloat()
             b1 = (-(1.0 + cosW) / a0).toFloat()
             b2 = (((1.0 + cosW) * 0.5) / a0).toFloat()
+            a1 = ((-2.0 * cosW) / a0).toFloat()
+            a2 = ((1.0 - alpha) / a0).toFloat()
+        }
+
+        fun setBandPass(sr: Float, freq: Float, q: Float) {
+            val w0 = (2.0 * PI * freq.coerceIn(20f, sr * 0.45f) / sr)
+            val cosW = cos(w0)
+            val alpha = sin(w0) / (2.0 * q)
+            val a0 = 1.0 + alpha
+            b0 = (alpha / a0).toFloat()
+            b1 = 0f
+            b2 = (-alpha / a0).toFloat()
             a1 = ((-2.0 * cosW) / a0).toFloat()
             a2 = ((1.0 - alpha) / a0).toFloat()
         }

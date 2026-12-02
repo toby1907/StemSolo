@@ -31,7 +31,8 @@ object AudioExporter {
         frameCount: Int,
         outputPcmFile: File,
         vocalOverdub: VocalOverdubInput? = null,
-        sampleRate: Int = 44100
+        sampleRate: Int = 44100,
+        masterEq: MasterEqSettings = MasterEqSettings()
     ): Int {
         val active = stemsWithGains.filter { it.second > 0.001f && it.first.isFile }
         val activeOverdub = vocalOverdub?.takeIf { it.gain > 0.001f && it.pcmFile.isFile }
@@ -50,7 +51,7 @@ object AudioExporter {
                 return 0
             }
 
-            if (activeOverdub == null && active.size == 1 && active[0].second in 0.999f..1.001f) {
+            if (masterEq.isFlat && activeOverdub == null && active.size == 1 && active[0].second in 0.999f..1.001f) {
                 val totalBytes = safeFrames * PcmFileIo.BYTES_PER_FRAME
                 val buf = ByteArray(64 * 1024)
                 var remaining = totalBytes
@@ -77,6 +78,11 @@ object AudioExporter {
             val overdubBuf = if (activeOverdub != null) ByteArray(chunkBytes) else null
             val vocalFx = if (activeOverdub != null && !activeOverdub.fxSettings.isBypassed) {
                 VocalFxProcessor(sampleRate).apply { configure(activeOverdub.fxSettings) }
+            } else {
+                null
+            }
+            val eqProcessor = if (!masterEq.isFlat) {
+                MasterEqProcessor(sampleRate).apply { configure(masterEq) }
             } else {
                 null
             }
@@ -168,6 +174,11 @@ object AudioExporter {
                                 sumR += or * activeOverdub.gain
                             }
                         }
+                        if (eqProcessor != null) {
+                            eqProcessor.processSample(sumL / 32768f, sumR / 32768f)
+                            sumL = eqProcessor.outL * 32767f
+                            sumR = eqProcessor.outR * 32767f
+                        }
                         if (useGlueSoftClip) {
                             sumL = VocalFxProcessor.softClip(sumL / 32768f) * 32767f
                             sumR = VocalFxProcessor.softClip(sumR / 32768f) * 32767f
@@ -203,12 +214,13 @@ object AudioExporter {
         sampleRate: Int,
         format: ExportFormat,
         destinationUri: Uri,
-        vocalOverdub: VocalOverdubInput? = null
+        vocalOverdub: VocalOverdubInput? = null,
+        masterEq: MasterEqSettings = MasterEqSettings()
     ) {
         when (format) {
             ExportFormat.WAV -> {
                 context.contentResolver.openOutputStream(destinationUri)?.use { out ->
-                    WavFileWriter.writeMixedPcm16Files(out, stemsWithGains, frameCount, sampleRate, vocalOverdub)
+                    WavFileWriter.writeMixedPcm16Files(out, stemsWithGains, frameCount, sampleRate, vocalOverdub, masterEq)
                 } ?: throw IllegalStateException("Could not open destination file for writing.")
             }
 
@@ -217,7 +229,7 @@ object AudioExporter {
                 val stamp = System.currentTimeMillis()
                 val tempM4a = File(tempDir, "export_$stamp.m4a")
                 try {
-                    encodeMixToM4a(stemsWithGains, frameCount, sampleRate, tempDir, tempM4a, vocalOverdub)
+                    encodeMixToM4a(stemsWithGains, frameCount, sampleRate, tempDir, tempM4a, vocalOverdub, masterEq)
                     context.contentResolver.openOutputStream(destinationUri)?.use { out ->
                         BufferedInputStream(FileInputStream(tempM4a), 64 * 1024).use { input ->
                             input.copyTo(out, bufferSize = 64 * 1024)
@@ -242,7 +254,8 @@ object AudioExporter {
         sampleRate: Int,
         format: ExportFormat,
         fileName: String,
-        vocalOverdub: VocalOverdubInput? = null
+        vocalOverdub: VocalOverdubInput? = null,
+        masterEq: MasterEqSettings = MasterEqSettings()
     ): Uri {
         val shareDir = File(context.cacheDir, "shared_exports").apply { if (!exists()) mkdirs() }
         // Clean up older shared exports so cache doesn't grow over time
@@ -252,13 +265,13 @@ object AudioExporter {
         when (format) {
             ExportFormat.WAV -> {
                 FileOutputStream(outFile).use { out ->
-                    WavFileWriter.writeMixedPcm16Files(out, stemsWithGains, frameCount, sampleRate, vocalOverdub)
+                    WavFileWriter.writeMixedPcm16Files(out, stemsWithGains, frameCount, sampleRate, vocalOverdub, masterEq)
                 }
             }
 
             ExportFormat.M4A -> {
                 val tempDir = File(context.cacheDir, "export_tmp").apply { if (!exists()) mkdirs() }
-                encodeMixToM4a(stemsWithGains, frameCount, sampleRate, tempDir, outFile, vocalOverdub)
+                encodeMixToM4a(stemsWithGains, frameCount, sampleRate, tempDir, outFile, vocalOverdub, masterEq)
             }
         }
 
@@ -275,7 +288,8 @@ object AudioExporter {
         sampleRate: Int,
         tempDir: File,
         outM4aFile: File,
-        vocalOverdub: VocalOverdubInput? = null
+        vocalOverdub: VocalOverdubInput? = null,
+        masterEq: MasterEqSettings = MasterEqSettings()
     ) {
         val active = stemsWithGains.filter { it.second > 0.001f && it.first.isFile }
         val activeOverdub = vocalOverdub?.takeIf { it.gain > 0.001f && it.pcmFile.isFile }
@@ -284,7 +298,7 @@ object AudioExporter {
         }
 
         val codec = AacM4aCodec(bitRate = EXPORT_M4A_BITRATE)
-        if (activeOverdub == null && active.size == 1 && active[0].second in 0.999f..1.001f) {
+        if (masterEq.isFlat && activeOverdub == null && active.size == 1 && active[0].second in 0.999f..1.001f) {
             // Fast path: encode single stem PCM directly without extra mix copy
             codec.encodePcm16(active[0].first, sampleRate, outM4aFile)
             return
@@ -292,7 +306,7 @@ object AudioExporter {
 
         val tempPcm = File(tempDir, "mix_${System.currentTimeMillis()}.pcm")
         try {
-            val mixedFrames = mixToPcm16File(active, frameCount, tempPcm, activeOverdub, sampleRate)
+            val mixedFrames = mixToPcm16File(active, frameCount, tempPcm, activeOverdub, sampleRate, masterEq)
             if (mixedFrames <= 0) {
                 throw IllegalStateException("No audio frames available to export.")
             }

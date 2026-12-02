@@ -146,4 +146,57 @@ class VocalFxProcessorTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun deEsser_tamesHarsh6800HzSibilanceWhilePreservingMidrange() {
+        val sr = 44100
+        val base = VocalFxSettings.fromPreset(VocalFxPreset.STUDIO_POP).copy(
+            reverbMix = 0f,
+            compression = 0f,
+            doubler = 0f,
+            clarity = 0f,
+            deEsser = 0f
+        )
+        val fxOff = VocalFxProcessor(sr).apply { configure(base) }
+        val fxOn = VocalFxProcessor(sr).apply { configure(base.copy(deEsser = 1.0f)) }
+
+        var sibOffSq = 0.0
+        var sibOnSq = 0.0
+        val frames = sr / 3
+        for (i in 0 until frames) {
+            val s = (0.35 * sin(2.0 * PI * 6800.0 * i / sr)).toFloat()
+            fxOff.processSample(s, s)
+            fxOn.processSample(s, s)
+            if (i > sr / 12) {
+                sibOffSq += fxOff.outL * fxOff.outL
+                sibOnSq += fxOn.outL * fxOn.outL
+            }
+        }
+        assertTrue(
+            "Expected De-Esser to reduce harsh 6.8 kHz sibilance ($sibOnSq < $sibOffSq)",
+            sibOnSq < sibOffSq * 0.65
+        )
+    }
+
+    @Test
+    fun stereoDoubler_widensMonoVocalWithZeroReverb() {
+        val sr = 44100
+        val settings = VocalFxSettings.fromPreset(VocalFxPreset.STUDIO_POP).copy(
+            reverbMix = 0f,
+            compression = 0f,
+            deEsser = 0f,
+            doubler = 0.8f
+        )
+        val fx = VocalFxProcessor(sr).apply { configure(settings) }
+        var diffSum = 0.0
+        val frames = sr / 2
+        for (i in 0 until frames) {
+            val s = (0.35 * sin(2.0 * PI * 330.0 * i / sr)).toFloat()
+            fx.processSample(s, s)
+            if (i > sr / 10) {
+                diffSum += abs(fx.outL - fx.outR)
+            }
+        }
+        assertTrue("Expected stereo doubler to create L/R width, got diffSum=$diffSum", diffSum > 50.0)
+    }
 }

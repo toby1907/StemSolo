@@ -45,7 +45,8 @@ object WavFileWriter {
         stemsWithGains: List<Pair<File, Float>>,
         frameCount: Int,
         sampleRate: Int,
-        vocalOverdub: VocalOverdubInput? = null
+        vocalOverdub: VocalOverdubInput? = null,
+        masterEq: MasterEqSettings = MasterEqSettings()
     ) {
         val active = stemsWithGains.filter { it.second > 0.001f && it.first.isFile }
         val activeOverdub = vocalOverdub?.takeIf { it.gain > 0.001f && it.pcmFile.isFile }
@@ -61,7 +62,7 @@ object WavFileWriter {
         val buffered = BufferedOutputStream(outputStream, 64 * 1024)
         buffered.write(buildHeader(dataSize, sampleRate))
 
-        if (activeOverdub == null && active.size == 1 && active[0].second in 0.999f..1.001f) {
+        if (masterEq.isFlat && activeOverdub == null && active.size == 1 && active[0].second in 0.999f..1.001f) {
             // Fast path: single stem at 100% gain
             val file = active[0].first
             val buf = ByteArray(64 * 1024)
@@ -89,6 +90,11 @@ object WavFileWriter {
         val overdubBuf = if (activeOverdub != null) ByteArray(chunkBytes) else null
         val vocalFx = if (activeOverdub != null && !activeOverdub.fxSettings.isBypassed) {
             VocalFxProcessor(sampleRate).apply { configure(activeOverdub.fxSettings) }
+        } else {
+            null
+        }
+        val eqProcessor = if (!masterEq.isFlat) {
+            MasterEqProcessor(sampleRate).apply { configure(masterEq) }
         } else {
             null
         }
@@ -179,6 +185,11 @@ object WavFileWriter {
                             sumL += ol * activeOverdub.gain
                             sumR += or * activeOverdub.gain
                         }
+                    }
+                    if (eqProcessor != null) {
+                        eqProcessor.processSample(sumL / 32768f, sumR / 32768f)
+                        sumL = eqProcessor.outL * 32767f
+                        sumR = eqProcessor.outR * 32767f
                     }
                     if (useGlueSoftClip) {
                         sumL = VocalFxProcessor.softClip(sumL / 32768f) * 32767f

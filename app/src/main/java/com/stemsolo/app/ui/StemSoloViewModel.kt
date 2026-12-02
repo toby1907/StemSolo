@@ -11,11 +11,15 @@ import com.stemsolo.app.audio.DecodedAudio
 import com.stemsolo.app.audio.EnginePreference
 import com.stemsolo.app.audio.ExportFormat
 import com.stemsolo.app.audio.LibraryFilter
+import com.stemsolo.app.audio.MasterEqPreset
+import com.stemsolo.app.audio.MasterEqSettings
+import com.stemsolo.app.audio.MetronomeMath
 import com.stemsolo.app.audio.MixPreset
 import com.stemsolo.app.audio.PlaybackQueue
 import com.stemsolo.app.audio.PracticeMath
 import com.stemsolo.app.audio.QueueNavigationResult
 import com.stemsolo.app.audio.RecordingAlignment
+import com.stemsolo.app.audio.RecordingCountInPlayer
 import com.stemsolo.app.audio.RepeatMode
 import com.stemsolo.app.audio.SavedTrack
 import com.stemsolo.app.audio.SeparatedStems
@@ -73,6 +77,7 @@ data class StemSoloUiState(
     val isRecording: Boolean = false,
     val micLevel: Float = 0f,
     val recordedDurationMs: Long = 0L,
+    val vocalTakes: List<VocalTakeTrack> = emptyList(),
     val vocalTake: VocalTakeTrack? = null,
     val vocalTakeGain: Float = 1.0f,
     val isVocalTakeMuted: Boolean = false,
@@ -92,6 +97,12 @@ data class StemSoloUiState(
     val isLoopEnabled: Boolean = false,
     val repeatMode: RepeatMode = RepeatMode.ALL,
     val isShuffleEnabled: Boolean = false,
+    val masterEq: MasterEqSettings = MasterEqSettings(),
+    val metronomeEnabled: Boolean = false,
+    val metronomeBpm: Int = MetronomeMath.DEFAULT_BPM,
+    val metronomeVolume: Float = 0.65f,
+    val countInEnabled: Boolean = true,
+    val countInBeatRemaining: Int? = null,
     val stemVolumes: Map<StemType, Float> = defaultInstrumentalVolumes(),
     val mutedStems: Set<StemType> = emptySet(),
     val soloStem: StemType? = null,
@@ -172,6 +183,8 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
     private var settingsPersistJob: Job? = null
     private var lyricsSearchJob: Job? = null
     private var trackSwitchJob: Job? = null
+    private var countInJob: Job? = null
+    private var tapTempoTimestamps: List<Long> = emptyList()
     private var shuffledTrackOrder: List<String> = emptyList()
 
     private var cachedDecodedAudio: DecodedAudio? = null
@@ -199,6 +212,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         }
         player.setRepeatSingleTrack(_uiState.value.repeatMode == RepeatMode.ONE)
         player.onTrackCompleted = { handleTrackCompleted() }
+        player.onMissingCacheFiles = { recoverActiveTrackFromLibrary(autoPlay = true) }
         restoreFromActiveSession()
         refreshModelInfo()
         refreshLibrary()
@@ -388,7 +402,8 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
 
             try {
                 val playableStems = libraryRepository.prepareForPlayback(track, playbackCacheDir)
-                val restoredVocal = libraryRepository.loadVocalTakeForPlayback(track.id, recordingCacheDir)
+                val restoredTakes = libraryRepository.loadVocalTakesForPlayback(track.id, recordingCacheDir)
+                val restoredActiveTake = restoredTakes?.activeTake
                 val restoredLyrics = libraryRepository.loadLyrics(track.id)
                 val initialVolumes = volumesForPreset(previousPreset)
                 val mixLabel = mixLabelFor(playableStems.orderedStems, initialVolumes, previousPreset, solo = null)
@@ -398,11 +413,11 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                 player.setPlaybackSpeed(1.0f)
                 player.setPitchSemitones(0)
                 player.setRepeatSingleTrack(_uiState.value.repeatMode == RepeatMode.ONE)
-                if (restoredVocal != null) {
-                    player.setVocalTake(restoredVocal.take)
-                    player.setVocalTakeGain(restoredVocal.gain)
-                    player.setVocalTakeOffsetMs(restoredVocal.offsetMs)
-                    player.setVocalFxSettings(restoredVocal.fxSettings)
+                if (restoredTakes != null && restoredActiveTake != null) {
+                    player.setVocalTake(restoredActiveTake)
+                    player.setVocalTakeGain(restoredTakes.gain)
+                    player.setVocalTakeOffsetMs(restoredTakes.offsetMs)
+                    player.setVocalFxSettings(restoredTakes.fxSettings)
                 }
                 StemSessionHolder.updatePlaybackSpeed(1.0f)
                 StemSessionHolder.updateProcessing(false)
@@ -426,16 +441,18 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                         mutedStems = emptySet(),
                         soloStem = null,
                         activePreset = previousPreset,
-                        vocalTake = restoredVocal?.take,
-                        vocalTakeGain = restoredVocal?.gain ?: 1.0f,
+                        vocalTakes = restoredTakes?.takes ?: emptyList(),
+                        vocalTake = restoredActiveTake,
+                        vocalTakeGain = restoredTakes?.gain ?: 1.0f,
                         isVocalTakeMuted = false,
-                        vocalTakeOffsetMs = restoredVocal?.offsetMs ?: RecordingAlignment.DEFAULT_OFFSET_MS,
-                        vocalFx = restoredVocal?.fxSettings ?: VocalFxSettings(),
+                        vocalTakeOffsetMs = restoredTakes?.offsetMs ?: RecordingAlignment.DEFAULT_OFFSET_MS,
+                        vocalFx = restoredTakes?.fxSettings ?: VocalFxSettings(),
                         lyrics = restoredLyrics,
                         isSyncingLyrics = false,
                         syncCursorIndex = 0,
-                        statusMessage = if (!autoPlay && restoredVocal != null) {
-                            "Restored saved vocal take (${formatElapsed(restoredVocal.take.durationMs)})"
+                        statusMessage = if (!autoPlay && restoredTakes != null && restoredActiveTake != null) {
+                            val countLabel = if (restoredTakes.takes.size > 1) "${restoredTakes.takes.size} takes" else formatElapsed(restoredActiveTake.durationMs)
+                            "Restored saved vocals ($countLabel)"
                         } else {
                             null
                         },
@@ -737,16 +754,34 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
             return
         }
         val willPlay = !player.playbackState.value.isPlaying
+        if (willPlay && !player.hasPlayableFiles()) {
+            recoverActiveTrackFromLibrary(autoPlay = true)
+            return
+        }
         player.togglePlayPause()
         if (willPlay && _uiState.value.stems != null) {
             StemSoloService.startOrSync(appContext)
         }
     }
 
+    private fun recoverActiveTrackFromLibrary(autoPlay: Boolean) {
+        val state = _uiState.value
+        if (state.isProcessing) return
+        val activeId = state.activeTrackId
+        val target = state.savedTracks.firstOrNull { it.id == activeId }
+            ?: state.savedTracks.firstOrNull { it.title == state.stems?.title }
+            ?: return
+        openSavedTrack(target, autoPlay = autoPlay, preservePreset = true)
+    }
+
     fun startVocalRecording() {
         val state = _uiState.value
         val currentStems = state.stems ?: return
         if (state.isProcessing || state.isRecording) return
+        if (state.countInBeatRemaining != null) {
+            cancelCountIn()
+            return
+        }
 
         // Keep backing track at 1.0x speed during recording so mic & backing stay sample-rate locked
         if (state.playbackSpeed != 1.0f) {
@@ -758,6 +793,37 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
             player.seekToMs(0L)
         }
 
+        if (state.countInEnabled) {
+            player.pause()
+            countInJob?.cancel()
+            countInJob = viewModelScope.launch(Dispatchers.Default) {
+                try {
+                    val finished = RecordingCountInPlayer.playCountIn(
+                        bpm = _uiState.value.metronomeBpm,
+                        sampleRate = currentStems.sampleRate
+                    ) { beat ->
+                        _uiState.update { it.copy(countInBeatRemaining = beat) }
+                    }
+                    _uiState.update { it.copy(countInBeatRemaining = null) }
+                    if (finished) {
+                        beginActualVocalRecording(currentStems)
+                    }
+                } catch (_: CancellationException) {
+                    _uiState.update { it.copy(countInBeatRemaining = null) }
+                }
+            }
+        } else {
+            beginActualVocalRecording(currentStems)
+        }
+    }
+
+    fun cancelCountIn() {
+        countInJob?.cancel()
+        countInJob = null
+        _uiState.update { it.copy(countInBeatRemaining = null) }
+    }
+
+    private fun beginActualVocalRecording(currentStems: SeparatedStems) {
         val startFrame = player.currentFrame()
         playbackStartedForRecording = false
         player.setRepeatSingleTrack(false)
@@ -784,16 +850,80 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(errorMessage = null) }
     }
 
+    fun toggleCountInEnabled() {
+        _uiState.update { it.copy(countInEnabled = !it.countInEnabled) }
+    }
+
+    fun selectMasterEqPreset(preset: MasterEqPreset) {
+        val updated = MasterEqSettings.fromPreset(preset)
+        player.setMasterEqSettings(updated)
+        _uiState.update { it.copy(masterEq = updated) }
+    }
+
+    fun setMasterEqBand(bassDb: Float? = null, midDb: Float? = null, trebleDb: Float? = null) {
+        val cur = _uiState.value.masterEq
+        val b = MasterEqSettings.clampDb(bassDb ?: cur.bassDb)
+        val m = MasterEqSettings.clampDb(midDb ?: cur.midDb)
+        val t = MasterEqSettings.clampDb(trebleDb ?: cur.trebleDb)
+        val matched = MasterEqPreset.entries.firstOrNull {
+            kotlin.math.abs(it.bassDb - b) < 0.05f &&
+                kotlin.math.abs(it.midDb - m) < 0.05f &&
+                kotlin.math.abs(it.trebleDb - t) < 0.05f
+        }
+        val updated = MasterEqSettings(bassDb = b, midDb = m, trebleDb = t, preset = matched)
+        player.setMasterEqSettings(updated)
+        _uiState.update { it.copy(masterEq = updated) }
+    }
+
+    fun toggleMetronomeEnabled() {
+        val state = _uiState.value
+        val next = !state.metronomeEnabled
+        player.setMetronome(next, state.metronomeBpm, state.metronomeVolume)
+        _uiState.update { it.copy(metronomeEnabled = next) }
+    }
+
+    fun adjustMetronomeBpm(delta: Int) {
+        val state = _uiState.value
+        val nextBpm = MetronomeMath.clampBpm(state.metronomeBpm + delta)
+        player.setMetronome(state.metronomeEnabled, nextBpm, state.metronomeVolume)
+        _uiState.update { it.copy(metronomeBpm = nextBpm) }
+    }
+
+    fun setMetronomeVolume(volume: Float) {
+        val state = _uiState.value
+        val clamped = volume.coerceIn(0f, 1f)
+        player.setMetronome(state.metronomeEnabled, state.metronomeBpm, clamped)
+        _uiState.update { it.copy(metronomeVolume = clamped) }
+    }
+
+    fun tapMetronomeTempo() {
+        val now = System.currentTimeMillis()
+        val (updatedTaps, computedBpm) = MetronomeMath.recordTap(tapTempoTimestamps, now)
+        tapTempoTimestamps = updatedTaps
+        if (computedBpm != null) {
+            val state = _uiState.value
+            player.setMetronome(state.metronomeEnabled, computedBpm, state.metronomeVolume)
+            _uiState.update { it.copy(metronomeBpm = computedBpm) }
+        }
+    }
+
     fun stopVocalRecording() {
         if (!_uiState.value.isRecording && !playbackStartedForRecording) return
         playbackStartedForRecording = false
         player.pause()
         viewModelScope.launch {
-            val take = vocalRecorder.stopAndFinalize()
+            val stateBefore = _uiState.value
+            val existingTakes = stateBefore.vocalTakes
+            val nextNumber = (existingTakes.mapNotNull { it.label.removePrefix("Take ").toIntOrNull() }.maxOrNull() ?: existingTakes.size) + 1
+            val takeId = "t${System.currentTimeMillis()}"
+            val takeLabel = "Take $nextNumber"
+
+            val take = vocalRecorder.stopAndFinalize(takeId = takeId, takeLabel = takeLabel)
             player.setVocalTakeMutedForRecording(false)
             player.setRepeatSingleTrack(_uiState.value.repeatMode == RepeatMode.ONE)
             if (take != null) {
                 val state = _uiState.value
+                val updatedTakes = (state.vocalTakes + take).takeLast(TrackLibraryRepository.MAX_VOCAL_TAKES)
                 player.setVocalTake(take)
                 player.setVocalTakeGain(if (state.isVocalTakeMuted) 0f else state.vocalTakeGain)
                 player.setVocalTakeOffsetMs(state.vocalTakeOffsetMs)
@@ -805,15 +935,16 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                         isRecording = false,
                         micLevel = 0f,
                         recordedDurationMs = 0L,
+                        vocalTakes = updatedTakes,
                         vocalTake = take,
                         isVocalTakeMuted = false,
-                        statusMessage = "Saved vocal take (${formatElapsed(take.durationMs)}) — tap Play to audition!"
+                        statusMessage = "Saved ${take.label} (${formatElapsed(take.durationMs)}) — tap Play to audition!"
                     )
                 }
                 val trackId = state.activeTrackId
                 if (trackId != null) {
                     viewModelScope.launch(Dispatchers.IO) {
-                        val saved = libraryRepository.saveVocalTake(
+                        val saved = libraryRepository.saveVocalTakeSlot(
                             trackId = trackId,
                             take = take,
                             gain = state.vocalTakeGain,
@@ -902,6 +1033,34 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         persistVocalTakeSettingsDebounced()
     }
 
+    fun setVocalDeEsser(deEsser: Float) {
+        val current = _uiState.value.vocalFx
+        val updated = current.copy(deEsser = deEsser.coerceIn(0f, 1f))
+        player.setVocalFxSettings(updated)
+        _uiState.update { it.copy(vocalFx = updated) }
+        persistVocalTakeSettingsDebounced()
+    }
+
+    fun setVocalDoubler(doubler: Float) {
+        val current = _uiState.value.vocalFx
+        val updated = current.copy(doubler = doubler.coerceIn(0f, 1f))
+        player.setVocalFxSettings(updated)
+        _uiState.update { it.copy(vocalFx = updated) }
+        persistVocalTakeSettingsDebounced()
+    }
+
+    fun selectVocalTake(takeId: String) {
+        val state = _uiState.value
+        val target = state.vocalTakes.firstOrNull { it.id == takeId } ?: return
+        if (target.id == state.vocalTake?.id) return
+        player.setVocalTake(target)
+        _uiState.update { it.copy(vocalTake = target) }
+        val trackId = state.activeTrackId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            libraryRepository.setActiveVocalTake(trackId, target.id)
+        }
+    }
+
     fun toggleVocalMixGlue() {
         val current = _uiState.value.vocalFx
         val updated = current.copy(mixGlueEnabled = !current.mixGlueEnabled)
@@ -940,33 +1099,55 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun discardVocalTake() {
-        val trackId = _uiState.value.activeTrackId
-        discardVocalTakeInternal()
+        val state = _uiState.value
+        val activeTake = state.vocalTake ?: return
+        val trackId = state.activeTrackId
+        val remaining = state.vocalTakes.filter { it.id != activeTake.id }
+        val nextActive = remaining.lastOrNull()
+
+        if (activeTake.pcmFile.parentFile?.canonicalPath == recordingCacheDir.canonicalPath) {
+            activeTake.pcmFile.delete()
+        }
+        player.setVocalTake(nextActive)
+        _uiState.update {
+            it.copy(
+                vocalTakes = remaining,
+                vocalTake = nextActive,
+                vocalTakeLevel = if (nextActive == null) 0f else it.vocalTakeLevel,
+                statusMessage = "${activeTake.label} discarded."
+            )
+        }
+
         if (trackId != null) {
             viewModelScope.launch(Dispatchers.IO) {
-                libraryRepository.deleteVocalTake(trackId)
+                libraryRepository.deleteVocalTakeSlot(trackId, activeTake.id)
                 val updatedLibrary = libraryRepository.listAll()
                 _uiState.update { it.copy(savedTracks = updatedLibrary) }
             }
         }
-        _uiState.update { it.copy(statusMessage = "Vocal take discarded.") }
     }
 
     private fun discardVocalTakeInternal() {
+        countInJob?.cancel()
+        countInJob = null
         settingsPersistJob?.cancel()
         playbackStartedForRecording = false
         vocalRecorder.cancelAndDiscard()
         player.setVocalTakeMutedForRecording(false)
         player.setVocalTake(null)
-        val cachedTakeFile = _uiState.value.vocalTake?.pcmFile
-        if (cachedTakeFile != null && cachedTakeFile.parentFile?.canonicalPath == recordingCacheDir.canonicalPath) {
-            cachedTakeFile.delete()
+        val recCanon = recordingCacheDir.canonicalPath
+        _uiState.value.vocalTakes.forEach { take ->
+            if (take.pcmFile.parentFile?.canonicalPath == recCanon) {
+                take.pcmFile.delete()
+            }
         }
         _uiState.update {
             it.copy(
                 isRecording = false,
+                countInBeatRemaining = null,
                 micLevel = 0f,
                 recordedDurationMs = 0L,
+                vocalTakes = emptyList(),
                 vocalTake = null,
                 vocalTakeLevel = 0f,
                 isVocalTakeMuted = false
@@ -1521,7 +1702,8 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                     sampleRate = currentStems.sampleRate,
                     format = format,
                     destinationUri = destinationUri,
-                    vocalOverdub = vocalOverdub
+                    vocalOverdub = vocalOverdub,
+                    masterEq = state.masterEq
                 )
                 _uiState.update {
                     it.copy(
@@ -1564,7 +1746,8 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                     sampleRate = currentStems.sampleRate,
                     format = format,
                     fileName = fileName,
-                    vocalOverdub = vocalOverdub
+                    vocalOverdub = vocalOverdub,
+                    masterEq = state.masterEq
                 )
                 _uiState.update {
                     it.copy(

@@ -343,4 +343,65 @@ class TrackLibraryRepositoryTest {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun multiTakeSlotsPersistSwitchAndDeleteIndependently() {
+        val root = File(System.getProperty("java.io.tmpdir"), "stemsolo_multitake_test_${System.currentTimeMillis()}").apply {
+            mkdirs()
+        }
+        val cacheDir = File(root, "cache").apply { mkdirs() }
+        val recCacheDir = File(root, "rec_cache").apply { mkdirs() }
+        val libDir = File(root, "library")
+        try {
+            val repo = TrackLibraryRepository(libDir)
+            val pcm = File(cacheDir, "stem.pcm").also { PcmFileIo.writeFloatArrayToFile(it, FloatArray(256 * 2) { 0.1f }) }
+            val saved = repo.save(
+                SeparatedStems(
+                    title = "Multi-Take Track",
+                    sampleRate = 44100,
+                    frameCount = 256,
+                    durationMs = 6000L,
+                    instrumentalFile = pcm,
+                    vocalsFile = pcm,
+                    waveformPeaks = listOf(0.5f),
+                    engineName = "Test",
+                    isNeuralModel = true,
+                    processingTimeMs = 100L
+                )
+            )
+
+            val f1 = File(cacheDir, "t1.pcm").also { PcmFileIo.writeFloatArrayToFile(it, FloatArray(128 * 2) { 0.25f }) }
+            val f2 = File(cacheDir, "t2.pcm").also { PcmFileIo.writeFloatArrayToFile(it, FloatArray(128 * 2) { 0.60f }) }
+            val take1 = VocalTakeTrack(f1, startFrame = 0, frameCount = 128, sampleRate = 44100, id = "t1", label = "Take 1")
+            val take2 = VocalTakeTrack(f2, startFrame = 64, frameCount = 128, sampleRate = 44100, id = "t2", label = "Take 2")
+            val fx = VocalFxSettings.fromPreset(VocalFxPreset.STUDIO_POP).copy(deEsser = 0.72f, doubler = 0.48f)
+
+            assertTrue(repo.saveVocalTakeSlot(saved.id, take1, gain = 1.1f, offsetMs = -70, fxSettings = fx))
+            assertTrue(repo.saveVocalTakeSlot(saved.id, take2, gain = 1.1f, offsetMs = -70, fxSettings = fx))
+            assertTrue(repo.listAll().single().hasVocalTake)
+
+            // Switch active take back to Take 1 and reload
+            assertTrue(repo.setActiveVocalTake(saved.id, "t1"))
+            val loaded = repo.loadVocalTakesForPlayback(saved.id, recCacheDir)
+            assertNotNull(loaded)
+            assertEquals(2, loaded!!.takes.size)
+            assertEquals("t1", loaded.activeTakeId)
+            assertEquals(0.72f, loaded.fxSettings.deEsser, 1e-3f)
+            assertEquals(0.48f, loaded.fxSettings.doubler, 1e-3f)
+
+            // Delete Take 2 -> Take 1 remains intact
+            val remainingActive = repo.deleteVocalTakeSlot(saved.id, "t2")
+            assertEquals("t1", remainingActive)
+            val afterDelete = repo.loadVocalTakesForPlayback(saved.id, recCacheDir)
+            assertNotNull(afterDelete)
+            assertEquals(1, afterDelete!!.takes.size)
+            assertEquals("Take 1", afterDelete.takes.single().label)
+
+            // Delete last take -> COVER badge clears
+            assertNull(repo.deleteVocalTakeSlot(saved.id, "t1"))
+            assertFalse(repo.listAll().single().hasVocalTake)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }
