@@ -12,8 +12,11 @@ import com.stemsolo.app.audio.EnginePreference
 import com.stemsolo.app.audio.ExportFormat
 import com.stemsolo.app.audio.LibraryFilter
 import com.stemsolo.app.audio.MixPreset
+import com.stemsolo.app.audio.PlaybackQueue
 import com.stemsolo.app.audio.PracticeMath
+import com.stemsolo.app.audio.QueueNavigationResult
 import com.stemsolo.app.audio.RecordingAlignment
+import com.stemsolo.app.audio.RepeatMode
 import com.stemsolo.app.audio.SavedTrack
 import com.stemsolo.app.audio.SeparatedStems
 import com.stemsolo.app.audio.SeparationProgress
@@ -25,6 +28,11 @@ import com.stemsolo.app.audio.VocalFxSettings
 import com.stemsolo.app.audio.VocalOverdubInput
 import com.stemsolo.app.audio.VocalRecorder
 import com.stemsolo.app.audio.VocalTakeTrack
+import com.stemsolo.app.lyrics.LrcLibClient
+import com.stemsolo.app.lyrics.LrcParser
+import com.stemsolo.app.lyrics.LrcSearchResult
+import com.stemsolo.app.lyrics.LyricLine
+import com.stemsolo.app.lyrics.LyricsTrack
 import com.stemsolo.app.ml.ModelRepository
 import com.stemsolo.app.ml.TFLiteModelSource
 import com.stemsolo.app.service.StemSessionHolder
@@ -70,11 +78,20 @@ data class StemSoloUiState(
     val isVocalTakeMuted: Boolean = false,
     val vocalTakeOffsetMs: Int = RecordingAlignment.DEFAULT_OFFSET_MS,
     val vocalFx: VocalFxSettings = VocalFxSettings(),
+    val lyrics: LyricsTrack? = null,
+    val isSyncingLyrics: Boolean = false,
+    val syncCursorIndex: Int = 0,
+    val isSearchingLyrics: Boolean = false,
+    val lyricsSearchQuery: String = "",
+    val lyricsSearchResults: List<LrcSearchResult> = emptyList(),
+    val lyricsSearchError: String? = null,
     val playbackSpeed: Float = 1.0f,
     val pitchSemitones: Int = 0,
     val loopStartMs: Long? = null,
     val loopEndMs: Long? = null,
     val isLoopEnabled: Boolean = false,
+    val repeatMode: RepeatMode = RepeatMode.ALL,
+    val isShuffleEnabled: Boolean = false,
     val stemVolumes: Map<StemType, Float> = defaultInstrumentalVolumes(),
     val mutedStems: Set<StemType> = emptySet(),
     val soloStem: StemType? = null,
@@ -153,6 +170,9 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
     @Volatile
     private var playbackStartedForRecording = false
     private var settingsPersistJob: Job? = null
+    private var lyricsSearchJob: Job? = null
+    private var trackSwitchJob: Job? = null
+    private var shuffledTrackOrder: List<String> = emptyList()
 
     private var cachedDecodedAudio: DecodedAudio? = null
 
@@ -161,6 +181,24 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
 
     init {
         StemSessionHolder.cancelSeparationCallback = { cancelSeparation() }
+        StemSessionHolder.skipPreviousCallback = {
+            if (_uiState.value.stems != null && !_uiState.value.isProcessing) {
+                skipToPreviousTrack()
+                true
+            } else {
+                false
+            }
+        }
+        StemSessionHolder.skipNextCallback = {
+            if (_uiState.value.stems != null && !_uiState.value.isProcessing) {
+                skipToNextTrack()
+                true
+            } else {
+                false
+            }
+        }
+        player.setRepeatSingleTrack(_uiState.value.repeatMode == RepeatMode.ONE)
+        player.onTrackCompleted = { handleTrackCompleted() }
         restoreFromActiveSession()
         refreshModelInfo()
         refreshLibrary()
@@ -316,7 +354,11 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun openSavedTrack(track: SavedTrack) {
+    fun openSavedTrack(
+        track: SavedTrack,
+        autoPlay: Boolean = false,
+        preservePreset: Boolean = false
+    ) {
         if (_uiState.value.isProcessing) return
         if (track.stemFiles.values.any { !it.exists() }) {
             _uiState.update { it.copy(errorMessage = "Saved audio files for '${track.title}' are missing.") }
@@ -324,10 +366,17 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
             return
         }
 
+        val previousPreset = if (preservePreset) {
+            _uiState.value.activePreset ?: MixPreset.INSTRUMENTS_ONLY
+        } else {
+            MixPreset.INSTRUMENTS_ONLY
+        }
+
+        trackSwitchJob?.cancel()
         player.pause()
         discardVocalTakeInternal()
-        viewModelScope.launch(Dispatchers.IO) {
-            if (track.isCompressed) {
+        trackSwitchJob = StemSessionHolder.workScope.launch(Dispatchers.IO) {
+            if (track.isCompressed && !autoPlay) {
                 val loadProg = SeparationProgress(
                     stage = SeparationStage.DECODING,
                     fraction = 0.5f,
@@ -340,11 +389,15 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
             try {
                 val playableStems = libraryRepository.prepareForPlayback(track, playbackCacheDir)
                 val restoredVocal = libraryRepository.loadVocalTakeForPlayback(track.id, recordingCacheDir)
-                val initialVolumes = StemSoloUiState.defaultInstrumentalVolumes()
+                val restoredLyrics = libraryRepository.loadLyrics(track.id)
+                val initialVolumes = volumesForPreset(previousPreset)
+                val mixLabel = mixLabelFor(playableStems.orderedStems, initialVolumes, previousPreset, solo = null)
+
                 player.load(playableStems)
                 player.setStemGains(initialVolumes)
                 player.setPlaybackSpeed(1.0f)
                 player.setPitchSemitones(0)
+                player.setRepeatSingleTrack(_uiState.value.repeatMode == RepeatMode.ONE)
                 if (restoredVocal != null) {
                     player.setVocalTake(restoredVocal.take)
                     player.setVocalTakeGain(restoredVocal.gain)
@@ -353,7 +406,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                 }
                 StemSessionHolder.updatePlaybackSpeed(1.0f)
                 StemSessionHolder.updateProcessing(false)
-                StemSessionHolder.updateActiveStems(playableStems, mixLabel = "Instruments Only")
+                StemSessionHolder.updateActiveStems(playableStems, mixLabel = mixLabel)
 
                 _uiState.update {
                     it.copy(
@@ -372,13 +425,16 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                         stemVolumes = initialVolumes,
                         mutedStems = emptySet(),
                         soloStem = null,
-                        activePreset = MixPreset.INSTRUMENTS_ONLY,
+                        activePreset = previousPreset,
                         vocalTake = restoredVocal?.take,
                         vocalTakeGain = restoredVocal?.gain ?: 1.0f,
                         isVocalTakeMuted = false,
                         vocalTakeOffsetMs = restoredVocal?.offsetMs ?: RecordingAlignment.DEFAULT_OFFSET_MS,
                         vocalFx = restoredVocal?.fxSettings ?: VocalFxSettings(),
-                        statusMessage = if (restoredVocal != null) {
+                        lyrics = restoredLyrics,
+                        isSyncingLyrics = false,
+                        syncCursorIndex = 0,
+                        statusMessage = if (!autoPlay && restoredVocal != null) {
                             "Restored saved vocal take (${formatElapsed(restoredVocal.take.durationMs)})"
                         } else {
                             null
@@ -386,6 +442,13 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                         errorMessage = null
                     )
                 }
+
+                if (autoPlay) {
+                    player.play()
+                    StemSoloService.startOrSync(appContext)
+                }
+            } catch (_: CancellationException) {
+                StemSessionHolder.updateProcessing(false)
             } catch (e: Throwable) {
                 StemSessionHolder.updateProcessing(false)
                 _uiState.update {
@@ -397,6 +460,120 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+    }
+
+    fun cycleRepeatMode() {
+        val nextMode = _uiState.value.repeatMode.next()
+        player.setRepeatSingleTrack(nextMode == RepeatMode.ONE && !_uiState.value.isRecording)
+        _uiState.update {
+            it.copy(
+                repeatMode = nextMode,
+                statusMessage = nextMode.label
+            )
+        }
+    }
+
+    fun toggleShuffle() {
+        val state = _uiState.value
+        val nextShuffle = !state.isShuffleEnabled
+        shuffledTrackOrder = if (nextShuffle) {
+            PlaybackQueue.buildShuffledOrder(
+                trackIds = state.savedTracks.map { it.id },
+                currentTrackId = state.activeTrackId
+            )
+        } else {
+            emptyList()
+        }
+        _uiState.update {
+            it.copy(
+                isShuffleEnabled = nextShuffle,
+                statusMessage = if (nextShuffle) "Shuffle On" else "Shuffle Off"
+            )
+        }
+    }
+
+    private fun activeQueueTrackIds(state: StemSoloUiState): List<String> {
+        val rawIds = state.savedTracks.map { it.id }
+        if (!state.isShuffleEnabled) return rawIds
+        val reconciled = PlaybackQueue.reconcileShuffledOrder(
+            existingOrder = shuffledTrackOrder,
+            latestTrackIds = rawIds,
+            currentTrackId = state.activeTrackId
+        )
+        shuffledTrackOrder = reconciled
+        return reconciled
+    }
+
+    fun skipToNextTrack() {
+        val state = _uiState.value
+        if (state.isProcessing || state.isRecording) return
+        val tracks = state.savedTracks
+        val queueIds = activeQueueTrackIds(state)
+        val action = PlaybackQueue.resolveManualNext(
+            trackIds = queueIds,
+            currentTrackId = state.activeTrackId,
+            repeatMode = state.repeatMode
+        )
+        executeQueueAction(action, tracks, autoPlay = true)
+    }
+
+    fun skipToPreviousTrack() {
+        val state = _uiState.value
+        if (state.isProcessing || state.isRecording) return
+        val tracks = state.savedTracks
+        val queueIds = activeQueueTrackIds(state)
+        val action = PlaybackQueue.resolveManualPrevious(
+            trackIds = queueIds,
+            currentTrackId = state.activeTrackId,
+            positionMs = state.positionMs
+        )
+        executeQueueAction(action, tracks, autoPlay = true)
+    }
+
+    private fun handleTrackCompleted() {
+        val state = _uiState.value
+        if (state.isProcessing || state.isRecording) return
+        val tracks = state.savedTracks
+        val queueIds = activeQueueTrackIds(state)
+        val action = PlaybackQueue.resolveOnTrackComplete(
+            trackIds = queueIds,
+            currentTrackId = state.activeTrackId,
+            repeatMode = state.repeatMode
+        )
+        executeQueueAction(action, tracks, autoPlay = true)
+    }
+
+    private fun executeQueueAction(
+        action: QueueNavigationResult,
+        tracks: List<SavedTrack>,
+        autoPlay: Boolean
+    ) {
+        when (action) {
+            is QueueNavigationResult.PlayTrack -> {
+                val target = tracks.firstOrNull { it.id == action.trackId } ?: return
+                openSavedTrack(target, autoPlay = autoPlay, preservePreset = true)
+            }
+            QueueNavigationResult.RestartCurrent -> {
+                player.seekToMs(0L)
+                StemSessionHolder.notifySeeked()
+                if (autoPlay && !player.playbackState.value.isPlaying) {
+                    player.play()
+                    StemSoloService.startOrSync(appContext)
+                }
+            }
+            QueueNavigationResult.Stop -> {
+                // Player already stopped cleanly at EOF
+            }
+        }
+    }
+
+    private fun volumesForPreset(preset: MixPreset): Map<StemType, Float> = when (preset) {
+        MixPreset.INSTRUMENTS_ONLY -> StemSoloUiState.defaultInstrumentalVolumes()
+        MixPreset.ORIGINAL -> StemType.entries.associateWith { 1f }
+        MixPreset.VOCALS_ONLY -> StemType.entries.associateWith { if (it == StemType.VOCALS) 1f else 0f }
+        MixPreset.DRUMS_ONLY -> StemType.entries.associateWith { if (it == StemType.DRUMS) 1f else 0f }
+        MixPreset.BASS_ONLY -> StemType.entries.associateWith { if (it == StemType.BASS) 1f else 0f }
+        MixPreset.OTHER_ONLY -> StemType.entries.associateWith { if (it == StemType.OTHER) 1f else 0f }
     }
 
     fun deleteSavedTrack(track: SavedTrack) {
@@ -419,6 +596,8 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                     isPlaying = if (isActive) false else state.isPlaying,
                     positionMs = if (isActive) 0L else state.positionMs,
                     durationMs = if (isActive) 0L else state.durationMs,
+                    lyrics = if (isActive) null else state.lyrics,
+                    isSyncingLyrics = if (isActive) false else state.isSyncingLyrics,
                     statusMessage = "Deleted '${track.title}' from library"
                 )
             }
@@ -540,6 +719,9 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                 mutedStems = emptySet(),
                 soloStem = null,
                 activePreset = MixPreset.INSTRUMENTS_ONLY,
+                lyrics = null,
+                isSyncingLyrics = false,
+                syncCursorIndex = 0,
                 statusMessage = "Saved & isolated in ${formatElapsed(playableStems.processingTimeMs)}"
             )
         }
@@ -578,6 +760,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
 
         val startFrame = player.currentFrame()
         playbackStartedForRecording = false
+        player.setRepeatSingleTrack(false)
         player.setVocalTakeMutedForRecording(true)
 
         val started = vocalRecorder.start(
@@ -608,6 +791,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             val take = vocalRecorder.stopAndFinalize()
             player.setVocalTakeMutedForRecording(false)
+            player.setRepeatSingleTrack(_uiState.value.repeatMode == RepeatMode.ONE)
             if (take != null) {
                 val state = _uiState.value
                 player.setVocalTake(take)
@@ -810,6 +994,318 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         val target = (_uiState.value.positionMs + deltaMs).coerceIn(0L, _uiState.value.durationMs)
         player.seekToMs(target)
         StemSessionHolder.notifySeeked()
+    }
+
+    fun seekToMs(targetMs: Long) {
+        val duration = _uiState.value.durationMs
+        if (duration <= 0L) return
+        val clamped = targetMs.coerceIn(0L, duration)
+        player.seekToMs(clamped)
+        StemSessionHolder.notifySeeked()
+    }
+
+    fun importLyricsFromUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val raw = appContext.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
+                    it.readText()
+                } ?: throw IllegalStateException("Could not read lyrics file.")
+                val parsed = LrcParser.parse(raw, sourceLabel = "LRC File")
+                if (parsed.lines.isEmpty()) {
+                    _uiState.update { it.copy(errorMessage = "No lyric lines found in that file.") }
+                    return@launch
+                }
+                applyAndPersistLyrics(
+                    parsed,
+                    statusText = if (parsed.isSynced) {
+                        "Loaded ${parsed.lines.size} synced lyric lines"
+                    } else {
+                        "Loaded ${parsed.lines.size} lines — tap Sync to timestamp!"
+                    }
+                )
+            } catch (e: Throwable) {
+                _uiState.update { it.copy(errorMessage = e.message ?: "Failed to import lyrics file.") }
+            }
+        }
+    }
+
+    fun savePastedLyrics(rawText: String) {
+        val parsed = LrcParser.parse(rawText, sourceLabel = "Pasted")
+        if (parsed.lines.isEmpty()) {
+            _uiState.update { it.copy(errorMessage = "Paste at least one line of lyrics.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            applyAndPersistLyrics(
+                parsed,
+                statusText = if (parsed.isSynced) {
+                    "Saved ${parsed.lines.size} synced lyric lines"
+                } else {
+                    "Saved ${parsed.lines.size} lines — use Tap-to-Sync to time them!"
+                }
+            )
+        }
+    }
+
+    private fun applyAndPersistLyrics(lyrics: LyricsTrack, statusText: String) {
+        val trackId = _uiState.value.activeTrackId
+        if (trackId != null) {
+            libraryRepository.saveLyrics(trackId, lyrics)
+            val updatedLibrary = libraryRepository.listAll()
+            _uiState.update {
+                it.copy(
+                    lyrics = lyrics,
+                    isSyncingLyrics = false,
+                    syncCursorIndex = 0,
+                    savedTracks = updatedLibrary,
+                    statusMessage = statusText
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    lyrics = lyrics,
+                    isSyncingLyrics = false,
+                    syncCursorIndex = 0,
+                    statusMessage = statusText
+                )
+            }
+        }
+    }
+
+    fun nudgeLyricsOffset(deltaMs: Int) {
+        val current = _uiState.value.lyrics ?: return
+        val nextOffset = LrcParser.clampOffsetMs(current.offsetMs + deltaMs)
+        val updated = current.copy(offsetMs = nextOffset)
+        _uiState.update { it.copy(lyrics = updated) }
+        val trackId = _uiState.value.activeTrackId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            libraryRepository.updateLyricsOffset(trackId, nextOffset)
+        }
+    }
+
+    fun resetLyricsOffset() {
+        val current = _uiState.value.lyrics ?: return
+        if (current.offsetMs == 0) return
+        val updated = current.copy(offsetMs = 0)
+        _uiState.update { it.copy(lyrics = updated) }
+        val trackId = _uiState.value.activeTrackId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            libraryRepository.updateLyricsOffset(trackId, 0)
+        }
+    }
+
+    fun seekToLyricLine(line: LyricLine) {
+        if (!line.isTimestamped) return
+        val offset = _uiState.value.lyrics?.offsetMs ?: 0
+        val targetMs = (line.timestampMs - offset).coerceAtLeast(0L)
+        seekToMs(targetMs)
+    }
+
+    fun startTapToSync() {
+        val current = _uiState.value.lyrics ?: return
+        if (current.lines.isEmpty()) return
+        val resetLines = current.lines.map { it.copy(timestampMs = -1L) }
+        val working = current.copy(lines = resetLines, offsetMs = 0, isSynced = false)
+        _uiState.update {
+            it.copy(
+                lyrics = working,
+                isSyncingLyrics = true,
+                syncCursorIndex = 0
+            )
+        }
+        player.seekToMs(0L)
+        StemSessionHolder.notifySeeked()
+        if (!player.playbackState.value.isPlaying) {
+            player.play()
+            StemSoloService.startOrSync(appContext)
+        }
+    }
+
+    fun stampNextLyricLine() {
+        val state = _uiState.value
+        val current = state.lyrics ?: return
+        if (!state.isSyncingLyrics) return
+        val idx = state.syncCursorIndex
+        if (idx !in current.lines.indices) return
+
+        val stampedPosMs = state.positionMs.coerceAtLeast(0L)
+        val updatedLines = current.lines.toMutableList()
+        updatedLines[idx] = updatedLines[idx].copy(timestampMs = stampedPosMs)
+
+        val nextIdx = idx + 1
+        if (nextIdx >= updatedLines.size) {
+            val finalized = current.copy(
+                lines = updatedLines.sortedBy { it.timestampMs },
+                isSynced = true,
+                sourceLabel = "Synced"
+            )
+            viewModelScope.launch(Dispatchers.IO) {
+                applyAndPersistLyrics(finalized, statusText = "All ${finalized.lines.size} lines synced & saved!")
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    lyrics = current.copy(lines = updatedLines),
+                    syncCursorIndex = nextIdx
+                )
+            }
+        }
+    }
+
+    fun undoLastLyricStamp() {
+        val state = _uiState.value
+        val current = state.lyrics ?: return
+        if (!state.isSyncingLyrics || state.syncCursorIndex <= 0) return
+        val prevIdx = state.syncCursorIndex - 1
+        val updatedLines = current.lines.toMutableList()
+        val prevTimestamp = updatedLines[prevIdx].timestampMs
+        updatedLines[prevIdx] = updatedLines[prevIdx].copy(timestampMs = -1L)
+        _uiState.update {
+            it.copy(
+                lyrics = current.copy(lines = updatedLines),
+                syncCursorIndex = prevIdx
+            )
+        }
+        if (prevTimestamp > 1500L) {
+            seekToMs(prevTimestamp - 1500L)
+        }
+    }
+
+    fun finishTapToSync() {
+        val state = _uiState.value
+        val current = state.lyrics ?: return
+        val stampedOnly = current.lines.filter { it.isTimestamped }.sortedBy { it.timestampMs }
+        if (stampedOnly.isEmpty()) {
+            _uiState.update { it.copy(isSyncingLyrics = false, syncCursorIndex = 0) }
+            return
+        }
+        val finalized = current.copy(
+            lines = stampedOnly,
+            isSynced = true,
+            sourceLabel = "Synced"
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            applyAndPersistLyrics(finalized, statusText = "Saved ${finalized.lines.size} synced lyric lines!")
+        }
+    }
+
+    fun cancelTapToSync() {
+        val trackId = _uiState.value.activeTrackId
+        _uiState.update { it.copy(isSyncingLyrics = false, syncCursorIndex = 0) }
+        if (trackId != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val saved = libraryRepository.loadLyrics(trackId)
+                if (saved != null) {
+                    _uiState.update { it.copy(lyrics = saved) }
+                }
+            }
+        }
+    }
+
+    fun clearLyrics() {
+        val trackId = _uiState.value.activeTrackId
+        _uiState.update {
+            it.copy(
+                lyrics = null,
+                isSyncingLyrics = false,
+                syncCursorIndex = 0,
+                statusMessage = "Lyrics removed."
+            )
+        }
+        if (trackId != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                libraryRepository.deleteLyrics(trackId)
+                val updatedLibrary = libraryRepository.listAll()
+                _uiState.update { it.copy(savedTracks = updatedLibrary) }
+            }
+        }
+    }
+
+    fun setGuideVocalsLevel(level: Float) {
+        setStemVolume(StemType.VOCALS, level.coerceIn(0f, 0.5f))
+    }
+
+    fun prepareAndSearchOnlineLyrics() {
+        val currentTitle = _uiState.value.stems?.title.orEmpty()
+        val cleaned = LrcLibClient.cleanSearchQuery(currentTitle)
+        _uiState.update {
+            it.copy(
+                lyricsSearchQuery = cleaned,
+                lyricsSearchError = null
+            )
+        }
+        if (cleaned.isNotBlank()) {
+            searchOnlineLyrics(cleaned)
+        }
+    }
+
+    fun updateLyricsSearchQuery(query: String) {
+        _uiState.update { it.copy(lyricsSearchQuery = query) }
+    }
+
+    fun searchOnlineLyrics(query: String = _uiState.value.lyricsSearchQuery) {
+        val q = query.trim()
+        if (q.isEmpty()) {
+            _uiState.update { it.copy(lyricsSearchResults = emptyList(), lyricsSearchError = "Enter a song title or artist name.") }
+            return
+        }
+        val durationMs = _uiState.value.durationMs.takeIf { it > 0L }
+        lyricsSearchJob?.cancel()
+        lyricsSearchJob = viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update {
+                it.copy(
+                    isSearchingLyrics = true,
+                    lyricsSearchQuery = q,
+                    lyricsSearchError = null
+                )
+            }
+            try {
+                val results = LrcLibClient.search(q, durationMs)
+                _uiState.update {
+                    it.copy(
+                        isSearchingLyrics = false,
+                        lyricsSearchResults = results,
+                        lyricsSearchError = if (results.isEmpty()) {
+                            "No lyrics found for \"$q\". Try shortening to \"Artist Title\"."
+                        } else null
+                    )
+                }
+            } catch (_: CancellationException) {
+                // Superseded by newer search
+            } catch (e: Throwable) {
+                val msg = when {
+                    e is java.net.UnknownHostException || e is java.net.ConnectException ->
+                        "No internet connection. You can still import a .LRC file or paste lyrics offline."
+                    e is java.net.SocketTimeoutException ->
+                        "Lyrics server timed out. Tap Search to try again."
+                    else -> e.message ?: "Failed to search lyrics."
+                }
+                _uiState.update {
+                    it.copy(
+                        isSearchingLyrics = false,
+                        lyricsSearchError = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectOnlineLyricsResult(result: LrcSearchResult) {
+        val raw = result.bestLyricsText
+        if (raw.isBlank()) return
+        val parsed = LrcParser.parse(raw, sourceLabel = "LRCLIB")
+        if (parsed.lines.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            applyAndPersistLyrics(
+                parsed,
+                statusText = if (parsed.isSynced) {
+                    "Downloaded & cached synced lyrics (${parsed.lines.size} lines)!"
+                } else {
+                    "Saved plain lyrics (${parsed.lines.size} lines) — tap Sync to time them!"
+                }
+            )
+        }
     }
 
     fun setPlaybackSpeed(speed: Float) {

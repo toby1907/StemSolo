@@ -140,11 +140,15 @@ class StemSoloService : Service() {
             }
 
             override fun onSkipToPrevious() {
-                skipBy(-SKIP_MS)
+                if (!StemSessionHolder.requestSkipPrevious()) {
+                    skipBy(-SKIP_MS)
+                }
             }
 
             override fun onSkipToNext() {
-                skipBy(SKIP_MS)
+                if (!StemSessionHolder.requestSkipNext()) {
+                    skipBy(SKIP_MS)
+                }
             }
 
             override fun onCustomAction(action: String, extras: Bundle?) {

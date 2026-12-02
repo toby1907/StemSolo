@@ -403,6 +403,103 @@ object StudioIcons {
         }
     }
 
+    val Sliders: ImageVector by lazy {
+        icon("Sliders") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round
+            ) {
+                moveTo(6f, 4f); verticalLineTo(20f)
+                moveTo(12f, 4f); verticalLineTo(20f)
+                moveTo(18f, 4f); verticalLineTo(20f)
+                moveTo(4f, 9f); horizontalLineTo(8f)
+                moveTo(10f, 15f); horizontalLineTo(14f)
+                moveTo(16f, 10f); horizontalLineTo(20f)
+            }
+        }
+    }
+
+    val Plus: ImageVector by lazy {
+        icon("Plus") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2.1f,
+                strokeLineCap = StrokeCap.Round
+            ) {
+                moveTo(12f, 5f); verticalLineTo(19f)
+                moveTo(5f, 12f); horizontalLineTo(19f)
+            }
+        }
+    }
+
+    val Lyrics: ImageVector by lazy {
+        icon("Lyrics") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4f, 6f); horizontalLineTo(17f)
+                moveTo(4f, 11f); horizontalLineTo(20f)
+                moveTo(4f, 16f); horizontalLineTo(14f)
+                moveTo(4f, 20f); horizontalLineTo(10f)
+            }
+        }
+    }
+
+    val Fullscreen: ImageVector by lazy {
+        icon("Fullscreen") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4f, 9f); verticalLineTo(4f); horizontalLineTo(9f)
+                moveTo(15f, 4f); horizontalLineTo(20f); verticalLineTo(9f)
+                moveTo(20f, 15f); verticalLineTo(20f); horizontalLineTo(15f)
+                moveTo(9f, 20f); horizontalLineTo(4f); verticalLineTo(15f)
+            }
+        }
+    }
+
+    val SkipPrevious: ImageVector by lazy {
+        icon("SkipPrevious") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(6f, 6f); horizontalLineTo(8.2f); verticalLineTo(18f); horizontalLineTo(6f); close()
+                moveTo(18f, 6f); lineTo(9.5f, 12f); lineTo(18f, 18f); close()
+            }
+        }
+    }
+
+    val SkipNext: ImageVector by lazy {
+        icon("SkipNext") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(15.8f, 6f); horizontalLineTo(18f); verticalLineTo(18f); horizontalLineTo(15.8f); close()
+                moveTo(6f, 6f); lineTo(14.5f, 12f); lineTo(6f, 18f); close()
+            }
+        }
+    }
+
+    val Shuffle: ImageVector by lazy {
+        icon("Shuffle") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(16f, 4f); lineTo(20f, 7f); lineTo(16f, 10f)
+                moveTo(4f, 17f); lineTo(9f, 17f); lineTo(15f, 7f); lineTo(20f, 7f)
+                moveTo(16f, 14f); lineTo(20f, 17f); lineTo(16f, 20f)
+                moveTo(4f, 7f); lineTo(9f, 7f); lineTo(11f, 10.3f)
+                moveTo(13.2f, 14f); lineTo(15f, 17f); lineTo(20f, 17f)
+            }
+        }
+    }
+
     private inline fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector {
         return ImageVector.Builder(
             name = name,
