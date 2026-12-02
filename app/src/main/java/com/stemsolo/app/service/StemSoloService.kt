@@ -312,6 +312,7 @@ class StemSoloService : Service() {
             PlaybackState.ACTION_SEEK_TO or
             PlaybackState.ACTION_STOP
 
+        val speed = if (isPlaying) StemSessionHolder.sessionState.value.playbackSpeed else 0.0f
         val state = PlaybackState.Builder()
             .setActions(actions)
             .addCustomAction(
@@ -323,7 +324,7 @@ class StemSoloService : Service() {
             .setState(
                 if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
                 positionMs,
-                if (isPlaying) 1.0f else 0.0f,
+                speed,
                 SystemClock.elapsedRealtime()
             )
             .build()

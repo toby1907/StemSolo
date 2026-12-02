@@ -3,6 +3,7 @@ package com.stemsolo.app.audio
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.media.PlaybackParams
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -62,6 +63,24 @@ class StemAudioPlayer {
         StemType.VOCALS to 0f
     )
 
+    @Volatile
+    private var playbackSpeed: Float = 1.0f
+
+    @Volatile
+    private var pitchSemitones: Int = 0
+
+    @Volatile
+    private var playbackParamsDirty: Boolean = false
+
+    @Volatile
+    private var loopEnabled: Boolean = false
+
+    @Volatile
+    private var loopStartFrame: Int = NO_LOOP
+
+    @Volatile
+    private var loopEndFrame: Int = NO_LOOP
+
     private val _playbackState = MutableStateFlow(PlaybackState())
     val playbackState: StateFlow<PlaybackState> = _playbackState.asStateFlow()
 
@@ -70,11 +89,56 @@ class StemAudioPlayer {
         stems = separatedStems
         frameCursor.set(0)
         pendingSeekFrame.set(NO_SEEK)
+        clearLoop()
         _playbackState.value = PlaybackState(
             isPlaying = false,
             positionMs = 0L,
             durationMs = separatedStems.durationMs
         )
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val clamped = PracticeMath.clampSpeed(speed)
+        if (playbackSpeed != clamped) {
+            playbackSpeed = clamped
+            playbackParamsDirty = true
+        }
+    }
+
+    fun setPitchSemitones(semitones: Int) {
+        val clamped = PracticeMath.clampSemitones(semitones)
+        if (pitchSemitones != clamped) {
+            pitchSemitones = clamped
+            playbackParamsDirty = true
+        }
+    }
+
+    fun setLoopRegionMs(startMs: Long?, endMs: Long?, enabled: Boolean) {
+        val current = stems
+        if (current == null || startMs == null || endMs == null || !enabled) {
+            loopEnabled = false
+            loopStartFrame = NO_LOOP
+            loopEndFrame = NO_LOOP
+            return
+        }
+        val valid = PracticeMath.validateLoopRangeMs(startMs, endMs, current.durationMs)
+        if (valid == null) {
+            loopEnabled = false
+            loopStartFrame = NO_LOOP
+            loopEndFrame = NO_LOOP
+            return
+        }
+        val sFrame = ((valid.first * current.sampleRate) / 1000L).toInt().coerceIn(0, current.frameCount - 1)
+        val eFrame = ((valid.second * current.sampleRate) / 1000L).toInt().coerceIn(sFrame + 1, current.frameCount)
+        loopStartFrame = sFrame
+        loopEndFrame = eFrame
+        loopEnabled = true
+    }
+
+    fun clearLoop() {
+        loopEnabled = false
+        loopStartFrame = NO_LOOP
+        loopEndFrame = NO_LOOP
     }
 
     fun setGains(instrumental: Float, vocal: Float) {
@@ -205,10 +269,16 @@ class StemAudioPlayer {
                 rafs[s] = raf
             }
 
+            applyPlaybackParamsSafe(audioTrack)
             audioTrack.play()
             var lastUiUpdateMs = 0L
 
             while (shouldPlay && scope.isActive) {
+                if (playbackParamsDirty) {
+                    playbackParamsDirty = false
+                    applyPlaybackParamsSafe(audioTrack)
+                }
+
                 val seekFrame = pendingSeekFrame.getAndSet(NO_SEEK)
                 if (seekFrame >= 0) {
                     val byteOffset = seekFrame.toLong() * PcmFileIo.BYTES_PER_FRAME
@@ -218,8 +288,30 @@ class StemAudioPlayer {
                     frameCursor.set(seekFrame)
                 }
 
-                val startFrame = frameCursor.get()
+                var startFrame = frameCursor.get()
+
+                // Sample-exact A-B loop wrap
+                val lEnabled = loopEnabled
+                val lStart = loopStartFrame
+                val lEnd = loopEndFrame
+                if (lEnabled && lStart >= 0 && lEnd > lStart && startFrame >= lEnd) {
+                    val byteOffset = lStart.toLong() * PcmFileIo.BYTES_PER_FRAME
+                    for (s in 0 until stemCount) {
+                        rafs[s]?.let { raf -> raf.seek(byteOffset.coerceAtMost(raf.length())) }
+                    }
+                    frameCursor.set(lStart)
+                    startFrame = lStart
+                }
+
                 if (startFrame >= totalFrames) {
+                    if (lEnabled && lStart >= 0 && lEnd > lStart) {
+                        val byteOffset = lStart.toLong() * PcmFileIo.BYTES_PER_FRAME
+                        for (s in 0 until stemCount) {
+                            rafs[s]?.let { raf -> raf.seek(byteOffset.coerceAtMost(raf.length())) }
+                        }
+                        frameCursor.set(lStart)
+                        continue
+                    }
                     shouldPlay = false
                     frameCursor.set(0)
                     _playbackState.value = _playbackState.value.copy(
@@ -229,7 +321,14 @@ class StemAudioPlayer {
                     break
                 }
 
-                val framesToRead = min(chunkFrames, totalFrames - startFrame)
+                val framesToRead = PracticeMath.framesToReadInChunk(
+                    currentFrame = startFrame,
+                    chunkFrames = chunkFrames,
+                    totalFrames = totalFrames,
+                    loopEnabled = lEnabled && lStart >= 0 && lEnd > lStart,
+                    loopEndFrame = lEnd
+                )
+                if (framesToRead <= 0) continue
                 val bytesToRead = framesToRead * PcmFileIo.BYTES_PER_FRAME
 
                 var minBytesRead = bytesToRead
@@ -297,6 +396,17 @@ class StemAudioPlayer {
         }
     }
 
+    private fun applyPlaybackParamsSafe(audioTrack: AudioTrack) {
+        try {
+            val params = PlaybackParams()
+                .setSpeed(playbackSpeed)
+                .setPitch(PracticeMath.semitonesToPitchFactor(pitchSemitones))
+            audioTrack.playbackParams = params
+        } catch (_: Throwable) {
+            // Ignore if device HAL rejects an unusual speed/pitch combination
+        }
+    }
+
     private fun readFullyOrEof(raf: RandomAccessFile, buf: ByteArray, length: Int): Int {
         var total = 0
         while (total < length) {
@@ -309,5 +419,6 @@ class StemAudioPlayer {
 
     companion object {
         private const val NO_SEEK = -1
+        private const val NO_LOOP = -1
     }
 }

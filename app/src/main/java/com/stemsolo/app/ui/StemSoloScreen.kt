@@ -83,6 +83,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.stemsolo.app.audio.EnginePreference
 import com.stemsolo.app.audio.ExportFormat
 import com.stemsolo.app.audio.MixPreset
+import com.stemsolo.app.audio.PracticeMath
 import com.stemsolo.app.audio.SavedTrack
 import com.stemsolo.app.audio.SeparatedStems
 import com.stemsolo.app.audio.SeparationProgress
@@ -306,6 +307,13 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                         onStemVolumeChange = viewModel::setStemVolume,
                         onToggleStemMute = viewModel::toggleStemMute,
                         onToggleStemSolo = viewModel::toggleStemSolo,
+                        onSpeedChange = viewModel::setPlaybackSpeed,
+                        onAdjustPitch = viewModel::adjustPitchSemitones,
+                        onResetPitch = viewModel::resetPitch,
+                        onSetLoopA = viewModel::setLoopStart,
+                        onSetLoopB = viewModel::setLoopEnd,
+                        onToggleLoop = viewModel::toggleLoopEnabled,
+                        onClearLoop = viewModel::clearLoop,
                         onOpenExportSheet = { showExportSheet = true },
                         onQuickShare = { viewModel.shareCurrentMix(ExportFormat.M4A) }
                     )
@@ -628,6 +636,13 @@ private fun StudioMixerContent(
     onStemVolumeChange: (StemType, Float) -> Unit,
     onToggleStemMute: (StemType) -> Unit,
     onToggleStemSolo: (StemType) -> Unit,
+    onSpeedChange: (Float) -> Unit,
+    onAdjustPitch: (Int) -> Unit,
+    onResetPitch: () -> Unit,
+    onSetLoopA: () -> Unit,
+    onSetLoopB: () -> Unit,
+    onToggleLoop: () -> Unit,
+    onClearLoop: () -> Unit,
     onOpenExportSheet: () -> Unit,
     onQuickShare: () -> Unit
 ) {
@@ -676,10 +691,19 @@ private fun StudioMixerContent(
             } else {
                 0f
             }
+            val loopStartFrac = if (state.durationMs > 0L && state.loopStartMs != null) {
+                (state.loopStartMs.toFloat() / state.durationMs).coerceIn(0f, 1f)
+            } else null
+            val loopEndFrac = if (state.durationMs > 0L && state.loopEndMs != null) {
+                (state.loopEndMs.toFloat() / state.durationMs).coerceIn(0f, 1f)
+            } else null
 
             WaveformScrubber(
                 peaks = stems.waveformPeaks,
                 progressFraction = progressFraction,
+                loopStartFraction = loopStartFrac,
+                loopEndFraction = loopEndFrac,
+                loopEnabled = state.isLoopEnabled,
                 onSeekFraction = onSeekFraction,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -830,6 +854,18 @@ private fun StudioMixerContent(
             )
         }
     }
+
+    // 2b. Musician Practice Tools (A-B Loop, Tempo, Key Transpose)
+    PracticeToolsCard(
+        state = state,
+        onSpeedChange = onSpeedChange,
+        onAdjustPitch = onAdjustPitch,
+        onResetPitch = onResetPitch,
+        onSetLoopA = onSetLoopA,
+        onSetLoopB = onSetLoopB,
+        onToggleLoop = onToggleLoop,
+        onClearLoop = onClearLoop
+    )
 
     // 3. Individual Stem Faders (2-stem or 4-stem dynamically!)
     stems.orderedStems.forEach { stemType ->
@@ -1021,9 +1057,276 @@ private fun ExportMixSheetContent(
 }
 
 @Composable
+private fun PracticeToolsCard(
+    state: StemSoloUiState,
+    onSpeedChange: (Float) -> Unit,
+    onAdjustPitch: (Int) -> Unit,
+    onResetPitch: () -> Unit,
+    onSetLoopA: () -> Unit,
+    onSetLoopB: () -> Unit,
+    onToggleLoop: () -> Unit,
+    onClearLoop: () -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val hasActivePractice = state.isLoopEnabled || state.playbackSpeed != 1.0f || state.pitchSemitones != 0
+
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = StudioSurface),
+        border = BorderStroke(
+            1.dp,
+            if (hasActivePractice) EmeraldSuccess.copy(alpha = 0.5f) else StudioOutline
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (hasActivePractice) EmeraldSuccess.copy(alpha = 0.18f) else StudioSurfaceElevated
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = StudioIcons.RepeatLoop,
+                        contentDescription = null,
+                        tint = if (hasActivePractice) EmeraldSuccess else CyanInstrument,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Practice Tools",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextPrimary
+                    )
+                    val summaryParts = buildList {
+                        add("${formatSpeed(state.playbackSpeed)} tempo")
+                        if (state.pitchSemitones != 0) {
+                            val sign = if (state.pitchSemitones > 0) "+" else ""
+                            add("${sign}${state.pitchSemitones} st")
+                        }
+                        if (state.isLoopEnabled && state.loopStartMs != null && state.loopEndMs != null) {
+                            add("Loop ${formatTime(state.loopStartMs)}–${formatTime(state.loopEndMs)}")
+                        } else {
+                            add("A-B Loop")
+                        }
+                    }
+                    Text(
+                        text = summaryParts.joinToString(" • "),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (hasActivePractice) EmeraldSuccess else TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = if (expanded) "Hide" else "Open",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = CyanInstrument
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 14.dp)
+                ) {
+                    // 1. A-B Loop Controls
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "A-B Loop Repeat",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextSecondary
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            PracticeChip(
+                                label = state.loopStartMs?.let { "A ${formatTime(it)}" } ?: "Set A",
+                                selected = state.loopStartMs != null,
+                                accent = EmeraldSuccess,
+                                onClick = onSetLoopA,
+                                modifier = Modifier.weight(1f)
+                            )
+                            PracticeChip(
+                                label = state.loopEndMs?.let { "B ${formatTime(it)}" } ?: "Set B",
+                                selected = state.loopEndMs != null,
+                                accent = EmeraldSuccess,
+                                onClick = onSetLoopB,
+                                modifier = Modifier.weight(1f)
+                            )
+                            PracticeChip(
+                                label = if (state.isLoopEnabled) "Loop On" else "Loop Off",
+                                selected = state.isLoopEnabled,
+                                accent = EmeraldSuccess,
+                                onClick = onToggleLoop,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (state.loopStartMs != null || state.loopEndMs != null) {
+                                IconButton(
+                                    onClick = onClearLoop,
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = StudioIcons.Close,
+                                        contentDescription = "Clear loop",
+                                        tint = TextSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Pitch-Preserving Tempo Selector
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Tempo (Pitch Locked)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextSecondary
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                        ) {
+                            PracticeMath.SPEED_PRESETS.forEach { spd ->
+                                val isSelected = kotlin.math.abs(state.playbackSpeed - spd) < 0.01f
+                                PracticeChip(
+                                    label = formatSpeed(spd),
+                                    selected = isSelected,
+                                    accent = CyanInstrument,
+                                    onClick = { onSpeedChange(spd) },
+                                    modifier = Modifier.width(62.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // 3. Key Transpose (Semitones)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Key Transpose (Semitones)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextSecondary
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            PracticeChip(
+                                label = "− 1 st",
+                                selected = false,
+                                accent = VioletBass,
+                                onClick = { onAdjustPitch(-1) },
+                                modifier = Modifier.width(72.dp)
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = StudioSurfaceElevated,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (state.pitchSemitones != 0) VioletBass.copy(alpha = 0.6f) else StudioOutline
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    val keyText = when {
+                                        state.pitchSemitones == 0 -> "Original Key (0 st)"
+                                        state.pitchSemitones > 0 -> "+${state.pitchSemitones} Semitones"
+                                        else -> "${state.pitchSemitones} Semitones"
+                                    }
+                                    Text(
+                                        text = keyText,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (state.pitchSemitones != 0) VioletBass else TextPrimary
+                                    )
+                                }
+                            }
+                            PracticeChip(
+                                label = "+ 1 st",
+                                selected = false,
+                                accent = VioletBass,
+                                onClick = { onAdjustPitch(1) },
+                                modifier = Modifier.width(72.dp)
+                            )
+                            if (state.pitchSemitones != 0) {
+                                TextButton(onClick = onResetPitch) {
+                                    Text("Reset", color = TextSecondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PracticeChip(
+    label: String,
+    selected: Boolean,
+    accent: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) accent.copy(alpha = 0.18f) else StudioSurfaceElevated,
+        border = BorderStroke(1.dp, if (selected) accent else StudioOutline),
+        modifier = modifier.height(36.dp)
+    ) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = if (selected) accent else TextPrimary,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+private fun formatSpeed(speed: Float): String {
+    return if (kotlin.math.abs(speed - 1.0f) < 0.01f) {
+        "1.0×"
+    } else if (kotlin.math.abs(speed * 10f - kotlin.math.round(speed * 10f)) < 0.01f) {
+        String.format("%.1f×", speed)
+    } else {
+        String.format("%.2f×", speed)
+    }
+}
+
+@Composable
 private fun WaveformScrubber(
     peaks: List<Float>,
     progressFraction: Float,
+    loopStartFraction: Float? = null,
+    loopEndFraction: Float? = null,
+    loopEnabled: Boolean = false,
     onSeekFraction: (Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1055,18 +1358,58 @@ private fun WaveformScrubber(
         val centerY = size.height / 2f
         val maxBarHeight = size.height * 0.78f
 
+        // A-B Loop Highlight Band behind bars
+        if (loopStartFraction != null && loopEndFraction != null && loopEndFraction > loopStartFraction) {
+            val leftX = horizontalPadding + loopStartFraction * usableWidth
+            val rightX = horizontalPadding + loopEndFraction * usableWidth
+            drawRect(
+                color = EmeraldSuccess.copy(alpha = if (loopEnabled) 0.18f else 0.08f),
+                topLeft = Offset(leftX, 0f),
+                size = Size((rightX - leftX).coerceAtLeast(2f), size.height)
+            )
+        }
+
         for (i in 0 until count) {
             val barFraction = i.toFloat() / count
             val isPlayed = barFraction <= progressFraction
+            val inLoop = loopEnabled && loopStartFraction != null && loopEndFraction != null &&
+                barFraction in loopStartFraction..loopEndFraction
             val barHeight = (safePeaks[i].coerceIn(0.08f, 1f) * maxBarHeight)
             val left = horizontalPadding + i * slotWidth + (slotWidth - barWidth) / 2f
             val top = centerY - barHeight / 2f
 
+            val barColor = when {
+                isPlayed && inLoop -> EmeraldSuccess
+                isPlayed -> CyanInstrument
+                inLoop -> EmeraldSuccess.copy(alpha = 0.45f)
+                else -> TextMuted.copy(alpha = 0.45f)
+            }
+
             drawRoundRect(
-                color = if (isPlayed) CyanInstrument else TextMuted.copy(alpha = 0.45f),
+                color = barColor,
                 topLeft = Offset(left, top),
                 size = Size(barWidth, barHeight),
                 cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
+            )
+        }
+
+        // A and B marker lines
+        if (loopStartFraction != null) {
+            val ax = horizontalPadding + loopStartFraction * usableWidth
+            drawLine(
+                color = EmeraldSuccess,
+                start = Offset(ax, 2.dp.toPx()),
+                end = Offset(ax, size.height - 2.dp.toPx()),
+                strokeWidth = 2.dp.toPx()
+            )
+        }
+        if (loopEndFraction != null) {
+            val bx = horizontalPadding + loopEndFraction * usableWidth
+            drawLine(
+                color = EmeraldSuccess,
+                start = Offset(bx, 2.dp.toPx()),
+                end = Offset(bx, size.height - 2.dp.toPx()),
+                strokeWidth = 2.dp.toPx()
             )
         }
 

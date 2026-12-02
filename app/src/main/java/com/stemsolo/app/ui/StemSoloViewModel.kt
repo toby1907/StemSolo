@@ -11,6 +11,7 @@ import com.stemsolo.app.audio.DecodedAudio
 import com.stemsolo.app.audio.EnginePreference
 import com.stemsolo.app.audio.ExportFormat
 import com.stemsolo.app.audio.MixPreset
+import com.stemsolo.app.audio.PracticeMath
 import com.stemsolo.app.audio.SavedTrack
 import com.stemsolo.app.audio.SeparatedStems
 import com.stemsolo.app.audio.SeparationProgress
@@ -48,6 +49,11 @@ data class StemSoloUiState(
     val isPlaying: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
+    val playbackSpeed: Float = 1.0f,
+    val pitchSemitones: Int = 0,
+    val loopStartMs: Long? = null,
+    val loopEndMs: Long? = null,
+    val isLoopEnabled: Boolean = false,
     val stemVolumes: Map<StemType, Float> = defaultInstrumentalVolumes(),
     val mutedStems: Set<StemType> = emptySet(),
     val soloStem: StemType? = null,
@@ -269,6 +275,9 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                 val initialVolumes = StemSoloUiState.defaultInstrumentalVolumes()
                 player.load(playableStems)
                 player.setStemGains(initialVolumes)
+                player.setPlaybackSpeed(1.0f)
+                player.setPitchSemitones(0)
+                StemSessionHolder.updatePlaybackSpeed(1.0f)
                 StemSessionHolder.updateProcessing(false)
                 StemSessionHolder.updateActiveStems(playableStems, mixLabel = "Instruments Only")
 
@@ -281,6 +290,11 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                         canReprocessCurrentTrack = false,
                         durationMs = playableStems.durationMs,
                         positionMs = 0L,
+                        playbackSpeed = 1.0f,
+                        pitchSemitones = 0,
+                        loopStartMs = null,
+                        loopEndMs = null,
+                        isLoopEnabled = false,
                         stemVolumes = initialVolumes,
                         mutedStems = emptySet(),
                         soloStem = null,
@@ -387,6 +401,9 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         val initialVolumes = StemSoloUiState.defaultInstrumentalVolumes()
         player.load(playableStems)
         player.setStemGains(initialVolumes)
+        player.setPlaybackSpeed(1.0f)
+        player.setPitchSemitones(0)
+        StemSessionHolder.updatePlaybackSpeed(1.0f)
         StemSessionHolder.updateActiveStems(playableStems, mixLabel = "Instruments Only")
         StemSessionHolder.updateProcessing(false)
 
@@ -400,6 +417,11 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                 canReprocessCurrentTrack = decoded.pcmFile.exists(),
                 durationMs = playableStems.durationMs,
                 positionMs = 0L,
+                playbackSpeed = 1.0f,
+                pitchSemitones = 0,
+                loopStartMs = null,
+                loopEndMs = null,
+                isLoopEnabled = false,
                 stemVolumes = initialVolumes,
                 mutedStems = emptySet(),
                 soloStem = null,
@@ -433,6 +455,98 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         val target = (_uiState.value.positionMs + deltaMs).coerceIn(0L, _uiState.value.durationMs)
         player.seekToMs(target)
         StemSessionHolder.notifySeeked()
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val clamped = PracticeMath.clampSpeed(speed)
+        player.setPlaybackSpeed(clamped)
+        StemSessionHolder.updatePlaybackSpeed(clamped)
+        _uiState.update { it.copy(playbackSpeed = clamped) }
+    }
+
+    fun adjustPitchSemitones(delta: Int) {
+        val target = PracticeMath.clampSemitones(_uiState.value.pitchSemitones + delta)
+        player.setPitchSemitones(target)
+        _uiState.update { it.copy(pitchSemitones = target) }
+    }
+
+    fun resetPitch() {
+        player.setPitchSemitones(0)
+        _uiState.update { it.copy(pitchSemitones = 0) }
+    }
+
+    fun setLoopStart() {
+        val state = _uiState.value
+        if (state.durationMs <= PracticeMath.MIN_LOOP_MS) return
+        val newA = state.positionMs.coerceIn(0L, state.durationMs - PracticeMath.MIN_LOOP_MS)
+        val existingB = state.loopEndMs
+        val validRange = if (existingB != null) {
+            PracticeMath.validateLoopRangeMs(newA, existingB, state.durationMs)
+        } else {
+            null
+        }
+
+        if (validRange != null) {
+            player.setLoopRegionMs(validRange.first, validRange.second, state.isLoopEnabled)
+            _uiState.update { it.copy(loopStartMs = validRange.first, loopEndMs = validRange.second) }
+        } else {
+            player.clearLoop()
+            _uiState.update {
+                it.copy(
+                    loopStartMs = newA,
+                    loopEndMs = null,
+                    isLoopEnabled = false
+                )
+            }
+        }
+    }
+
+    fun setLoopEnd() {
+        val state = _uiState.value
+        if (state.durationMs <= PracticeMath.MIN_LOOP_MS) return
+        val startA = state.loopStartMs ?: 0L
+        val candidateB = state.positionMs.coerceIn(0L, state.durationMs)
+        val validRange = PracticeMath.validateLoopRangeMs(startA, candidateB, state.durationMs)
+        if (validRange == null) {
+            _uiState.update { it.copy(statusMessage = "Set point B at least 1 second after point A.") }
+            return
+        }
+        player.setLoopRegionMs(validRange.first, validRange.second, enabled = true)
+        _uiState.update {
+            it.copy(
+                loopStartMs = validRange.first,
+                loopEndMs = validRange.second,
+                isLoopEnabled = true
+            )
+        }
+    }
+
+    fun toggleLoopEnabled() {
+        val state = _uiState.value
+        val a = state.loopStartMs
+        val b = state.loopEndMs
+        if (a == null || b == null) {
+            _uiState.update { it.copy(statusMessage = "Tap A and B while playing to set a loop section.") }
+            return
+        }
+        val nextEnabled = !state.isLoopEnabled
+        player.setLoopRegionMs(a, b, nextEnabled)
+        if (nextEnabled && (state.positionMs < a || state.positionMs >= b)) {
+            player.seekToMs(a)
+            StemSessionHolder.notifySeeked()
+        }
+        _uiState.update { it.copy(isLoopEnabled = nextEnabled) }
+    }
+
+    fun clearLoop() {
+        player.clearLoop()
+        _uiState.update {
+            it.copy(
+                loopStartMs = null,
+                loopEndMs = null,
+                isLoopEnabled = false
+            )
+        }
     }
 
     fun selectPreset(preset: MixPreset) {

@@ -323,6 +323,22 @@ object StudioIcons {
         }
     }
 
+    val RepeatLoop: ImageVector by lazy {
+        icon("RepeatLoop") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(17f, 4f); lineTo(20f, 7f); lineTo(17f, 10f)
+                moveTo(4f, 11f); verticalLineTo(9f); arcTo(2f, 2f, 0f, false, true, 6f, 7f); horizontalLineTo(20f)
+                moveTo(7f, 20f); lineTo(4f, 17f); lineTo(7f, 14f)
+                moveTo(20f, 13f); verticalLineTo(15f); arcTo(2f, 2f, 0f, false, true, 18f, 17f); horizontalLineTo(4f)
+            }
+        }
+    }
+
     private inline fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector {
         return ImageVector.Builder(
             name = name,
