@@ -49,6 +49,8 @@ data class StemSoloUiState(
     val isPlaying: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
+    val stemLevels: Map<StemType, Float> = emptyMap(),
+    val masterLevel: Float = 0f,
     val playbackSpeed: Float = 1.0f,
     val pitchSemitones: Int = 0,
     val loopStartMs: Long? = null,
@@ -130,7 +132,9 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                     state.copy(
                         isPlaying = playback.isPlaying,
                         positionMs = playback.positionMs,
-                        durationMs = if (playback.durationMs > 0) playback.durationMs else state.durationMs
+                        durationMs = if (playback.durationMs > 0) playback.durationMs else state.durationMs,
+                        stemLevels = playback.stemLevels,
+                        masterLevel = playback.masterLevel
                     )
                 }
             }

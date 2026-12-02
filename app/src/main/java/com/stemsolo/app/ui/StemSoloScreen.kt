@@ -8,6 +8,8 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -747,25 +749,43 @@ private fun StudioMixerContent(
                     )
                 }
 
-                Spacer(modifier = Modifier.width(24.dp))
+                Spacer(modifier = Modifier.width(20.dp))
 
-                FilledIconButton(
-                    onClick = onTogglePlayPause,
-                    shape = CircleShape,
-                    colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = CyanInstrument,
-                        contentColor = Color(0xFF042F38)
-                    ),
-                    modifier = Modifier.size(64.dp)
+                val animatedMaster by animateFloatAsState(
+                    targetValue = if (state.isPlaying) state.masterLevel else 0f,
+                    animationSpec = tween(durationMillis = 90),
+                    label = "masterHalo"
+                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.size(76.dp)
                 ) {
-                    Icon(
-                        imageVector = if (state.isPlaying) StudioIcons.Pause else StudioIcons.Play,
-                        contentDescription = if (state.isPlaying) "Pause" else "Play",
-                        modifier = Modifier.size(30.dp)
-                    )
+                    if (animatedMaster > 0.02f) {
+                        Box(
+                            modifier = Modifier
+                                .size((64f + animatedMaster * 12f).dp)
+                                .clip(CircleShape)
+                                .background(CyanInstrument.copy(alpha = (animatedMaster * 0.30f).coerceIn(0f, 0.32f)))
+                        )
+                    }
+                    FilledIconButton(
+                        onClick = onTogglePlayPause,
+                        shape = CircleShape,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = CyanInstrument,
+                            contentColor = Color(0xFF042F38)
+                        ),
+                        modifier = Modifier.size(64.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (state.isPlaying) StudioIcons.Pause else StudioIcons.Play,
+                            contentDescription = if (state.isPlaying) "Pause" else "Play",
+                            modifier = Modifier.size(30.dp)
+                        )
+                    }
                 }
 
-                Spacer(modifier = Modifier.width(24.dp))
+                Spacer(modifier = Modifier.width(20.dp))
 
                 IconButton(
                     onClick = onSkipForward,
@@ -873,6 +893,11 @@ private fun StudioMixerContent(
         val rawVolume = state.stemVolumes[stemType] ?: 1f
         val isSolo = state.soloStem == stemType
         val isEffectivelyMuted = state.isEffectivelyMuted(stemType)
+        val liveLevel = if (state.isPlaying && !isEffectivelyMuted) {
+            state.stemLevels[stemType] ?: 0f
+        } else {
+            0f
+        }
         StemChannelCard(
             title = stemType.label,
             subtitle = stemType.subtitle,
@@ -880,6 +905,7 @@ private fun StudioMixerContent(
             accent = accent,
             accentContainer = accentContainer,
             volume = rawVolume,
+            liveLevel = liveLevel,
             effectivelyMuted = isEffectivelyMuted,
             isSolo = isSolo,
             showSoloButton = stems.isFourStem,
@@ -1469,6 +1495,7 @@ private fun StemChannelCard(
     accent: Color,
     accentContainer: Color,
     volume: Float,
+    liveLevel: Float,
     effectivelyMuted: Boolean,
     isSolo: Boolean,
     showSoloButton: Boolean,
@@ -1477,6 +1504,11 @@ private fun StemChannelCard(
     onToggleSolo: () -> Unit
 ) {
     val effectivePercent = if (effectivelyMuted) 0 else (volume * 100).toInt()
+    val animatedLevel by animateFloatAsState(
+        targetValue = liveLevel.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 85),
+        label = "vu_$title"
+    )
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = StudioSurface),
@@ -1556,7 +1588,18 @@ private fun StemChannelCard(
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // 18-segment Studio LED VU Meter
+            StemLevelMeter(
+                level = animatedLevel,
+                accent = accent,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+            )
+
+            Spacer(modifier = Modifier.height(4.dp))
 
             Slider(
                 value = if (effectivelyMuted) 0f else volume,
@@ -1567,6 +1610,38 @@ private fun StemChannelCard(
                     activeTrackColor = accent,
                     inactiveTrackColor = StudioSurfaceElevated
                 )
+            )
+        }
+    }
+}
+
+@Composable
+private fun StemLevelMeter(
+    level: Float,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val segments = 18
+        val gap = 3.dp.toPx()
+        val segWidth = ((size.width - gap * (segments - 1)) / segments).coerceAtLeast(2f)
+        val activeCount = (level * segments).toInt()
+        val corner = CornerRadius(size.height / 2f, size.height / 2f)
+
+        for (i in 0 until segments) {
+            val left = i * (segWidth + gap)
+            val isLit = i < activeCount
+            val segColor = when {
+                !isLit -> StudioSurfaceElevated
+                i >= segments - 2 -> CoralVocal
+                i >= segments - 5 -> AmberDrums
+                else -> accent
+            }
+            drawRoundRect(
+                color = segColor,
+                topLeft = Offset(left, 0f),
+                size = Size(segWidth, size.height),
+                cornerRadius = corner
             )
         }
     }
@@ -1792,13 +1867,31 @@ private fun SavedLibrarySection(
                     }
                     Spacer(modifier = Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = track.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = if (isActive) CyanInstrument else TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = track.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = if (isActive) CyanInstrument else TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = if (track.isFourStem) VioletBassDim else CyanInstrumentDim
+                            ) {
+                                Text(
+                                    text = if (track.isFourStem) "4-STEM" else "2-STEM",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (track.isFourStem) VioletBass else CyanInstrument,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = "${formatTime(track.durationMs)} • ${formatBytes(track.sizeBytes)} • ${track.engineName}",

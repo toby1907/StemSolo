@@ -19,11 +19,14 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 data class PlaybackState(
     val isPlaying: Boolean = false,
     val positionMs: Long = 0L,
-    val durationMs: Long = 0L
+    val durationMs: Long = 0L,
+    val stemLevels: Map<StemType, Float> = emptyMap(),
+    val masterLevel: Float = 0f
 )
 
 /**
@@ -185,7 +188,9 @@ class StemAudioPlayer {
         }
         _playbackState.value = _playbackState.value.copy(
             isPlaying = false,
-            positionMs = posMs
+            positionMs = posMs,
+            stemLevels = emptyMap(),
+            masterLevel = 0f
         )
     }
 
@@ -255,6 +260,7 @@ class StemAudioPlayer {
         val stemCount = orderedTypes.size
         val stemBuffers = Array(stemCount) { ByteArray(chunkFrames * PcmFileIo.BYTES_PER_FRAME) }
         val localGains = FloatArray(stemCount)
+        val stemSqSums = DoubleArray(stemCount)
         val outShorts = ShortArray(chunkFrames * 2)
         val totalFrames = track.frameCount
 
@@ -345,10 +351,14 @@ class StemAudioPlayer {
                 val gainSnapshot = stemGains
                 for (s in 0 until stemCount) {
                     localGains[s] = gainSnapshot[orderedTypes[s]] ?: 0f
+                    stemSqSums[s] = 0.0
                 }
+                var masterSqSum = 0.0
+                var meterSamples = 0
 
                 for (f in 0 until validFrames) {
                     val bi = f * 4
+                    val sampleMeter = (f and 3) == 0
                     var sumL = 0f
                     var sumR = 0f
                     for (s in 0 until stemCount) {
@@ -357,8 +367,19 @@ class StemAudioPlayer {
                         val b = stemBuffers[s]
                         val l = ((b[bi + 1].toInt() shl 8) or (b[bi].toInt() and 0xFF)).toFloat()
                         val r = ((b[bi + 3].toInt() shl 8) or (b[bi + 2].toInt() and 0xFF)).toFloat()
-                        sumL += l * g
-                        sumR += r * g
+                        val gl = l * g
+                        val gr = r * g
+                        sumL += gl
+                        sumR += gr
+                        if (sampleMeter) {
+                            val mono = (gl + gr) * (0.5f / 32768f)
+                            stemSqSums[s] += (mono * mono).toDouble()
+                        }
+                    }
+                    if (sampleMeter) {
+                        val mMono = (sumL + sumR) * (0.5f / 32768f)
+                        masterSqSum += (mMono * mMono).toDouble()
+                        meterSamples++
                     }
                     val outIdx = f * 2
                     outShorts[outIdx] = sumL.roundToInt().coerceIn(-32768, 32767).toShort()
@@ -373,12 +394,22 @@ class StemAudioPlayer {
                     frameCursor.set(nextFrame)
 
                     val now = System.currentTimeMillis()
-                    if (now - lastUiUpdateMs >= 80L) {
+                    if (now - lastUiUpdateMs >= 75L) {
                         lastUiUpdateMs = now
                         val posMs = (nextFrame.toLong() * 1000L) / sampleRate
+                        val denom = meterSamples.coerceAtLeast(1).toDouble()
+                        val levels = HashMap<StemType, Float>(stemCount)
+                        for (s in 0 until stemCount) {
+                            val rms = sqrt(stemSqSums[s] / denom).toFloat()
+                            levels[orderedTypes[s]] = (sqrt(rms) * 1.45f).coerceIn(0f, 1f)
+                        }
+                        val masterRms = sqrt(masterSqSum / denom).toFloat()
+                        val masterLvl = (sqrt(masterRms) * 1.45f).coerceIn(0f, 1f)
                         _playbackState.value = _playbackState.value.copy(
                             isPlaying = true,
-                            positionMs = posMs.coerceAtMost(track.durationMs)
+                            positionMs = posMs.coerceAtMost(track.durationMs),
+                            stemLevels = levels,
+                            masterLevel = masterLvl
                         )
                     }
                 }
