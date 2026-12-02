@@ -46,6 +46,34 @@ enum class EnginePreference {
     SPECTRAL_DSP
 }
 
+enum class ExportFormat(
+    val extension: String,
+    val mimeType: String,
+    val title: String,
+    val subtitle: String
+) {
+    M4A(
+        extension = "m4a",
+        mimeType = "audio/mp4",
+        title = "Compact M4A (AAC 192 kbps)",
+        subtitle = "~8x smaller • ideal for sharing & phones"
+    ),
+    WAV(
+        extension = "wav",
+        mimeType = "audio/wav",
+        title = "Lossless WAV (16-bit PCM)",
+        subtitle = "Uncompressed studio audio • ideal for DAWs"
+    );
+
+    fun estimateBytes(durationMs: Long, sampleRate: Int): Long {
+        val seconds = (durationMs.coerceAtLeast(1000L) / 1000.0)
+        return when (this) {
+            M4A -> (seconds * (192_000.0 / 8.0)).toLong()
+            WAV -> (seconds * sampleRate.coerceAtLeast(8000) * PcmFileIo.BYTES_PER_FRAME).toLong() + 44L
+        }
+    }
+}
+
 /**
  * Disk-backed decoded stereo 16-bit little-endian PCM track.
  */

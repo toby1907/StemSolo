@@ -306,6 +306,23 @@ object StudioIcons {
         }
     }
 
+    val Share: ImageVector by lazy {
+        icon("Share") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(18f, 5f); arcTo(2.5f, 2.5f, 0f, true, true, 17.99f, 5f)
+                moveTo(6f, 12f); arcTo(2.5f, 2.5f, 0f, true, true, 5.99f, 12f)
+                moveTo(18f, 19f); arcTo(2.5f, 2.5f, 0f, true, true, 17.99f, 19f)
+                moveTo(8.2f, 10.8f); lineTo(15.8f, 6.2f)
+                moveTo(8.2f, 13.2f); lineTo(15.8f, 17.8f)
+            }
+        }
+    }
+
     private inline fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector {
         return ImageVector.Builder(
             name = name,

@@ -1,6 +1,8 @@
 package com.stemsolo.app.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -79,6 +81,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.stemsolo.app.audio.EnginePreference
+import com.stemsolo.app.audio.ExportFormat
 import com.stemsolo.app.audio.MixPreset
 import com.stemsolo.app.audio.SavedTrack
 import com.stemsolo.app.audio.SeparatedStems
@@ -112,6 +115,8 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
     val scrollState = rememberScrollState()
     val uiScope = rememberCoroutineScope()
     var showEngineSheet by remember { mutableStateOf(false) }
+    var showExportSheet by remember { mutableStateOf(false) }
+    var selectedExportFormat by remember { mutableStateOf(ExportFormat.M4A) }
     var trackPendingDelete by remember { mutableStateOf<SavedTrack?>(null) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -146,10 +151,30 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
         if (uri != null) viewModel.onModelSelected(uri)
     }
 
-    val wavExporter = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("audio/wav")
+    val m4aExporter = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument(ExportFormat.M4A.mimeType)
     ) { uri ->
-        if (uri != null) viewModel.exportCurrentMix(uri)
+        if (uri != null) viewModel.exportCurrentMix(uri, ExportFormat.M4A)
+    }
+
+    val wavExporter = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument(ExportFormat.WAV.mimeType)
+    ) { uri ->
+        if (uri != null) viewModel.exportCurrentMix(uri, ExportFormat.WAV)
+    }
+
+    LaunchedEffect(state.pendingShare) {
+        val payload = state.pendingShare ?: return@LaunchedEffect
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = payload.mimeType
+            putExtra(Intent.EXTRA_STREAM, payload.uri)
+            putExtra(Intent.EXTRA_TITLE, payload.fileName)
+            putExtra(Intent.EXTRA_SUBJECT, payload.fileName)
+            clipData = ClipData.newRawUri(payload.fileName, payload.uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(sendIntent, "Share ${payload.fileName}"))
+        viewModel.consumePendingShare()
     }
 
     LaunchedEffect(state.statusMessage) {
@@ -281,9 +306,8 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                         onStemVolumeChange = viewModel::setStemVolume,
                         onToggleStemMute = viewModel::toggleStemMute,
                         onToggleStemSolo = viewModel::toggleStemSolo,
-                        onExportMix = {
-                            wavExporter.launch(viewModel.suggestedExportFilename())
-                        }
+                        onOpenExportSheet = { showExportSheet = true },
+                        onQuickShare = { viewModel.shareCurrentMix(ExportFormat.M4A) }
                     )
                 }
 
@@ -359,6 +383,34 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                 onReprocessTrack = {
                     showEngineSheet = false
                     viewModel.reprocessCurrentTrack()
+                }
+            )
+        }
+    }
+
+    if (showExportSheet && state.stems != null) {
+        val exportSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showExportSheet = false },
+            sheetState = exportSheetState,
+            containerColor = StudioSurface
+        ) {
+            ExportMixSheetContent(
+                stems = state.stems!!,
+                selectedFormat = selectedExportFormat,
+                onSelectFormat = { selectedExportFormat = it },
+                onSaveToDevice = {
+                    showExportSheet = false
+                    val suggested = viewModel.suggestedExportFilename(selectedExportFormat)
+                    if (selectedExportFormat == ExportFormat.M4A) {
+                        m4aExporter.launch(suggested)
+                    } else {
+                        wavExporter.launch(suggested)
+                    }
+                },
+                onShare = {
+                    showExportSheet = false
+                    viewModel.shareCurrentMix(selectedExportFormat)
                 }
             )
         }
@@ -576,7 +628,8 @@ private fun StudioMixerContent(
     onStemVolumeChange: (StemType, Float) -> Unit,
     onToggleStemMute: (StemType) -> Unit,
     onToggleStemSolo: (StemType) -> Unit,
-    onExportMix: () -> Unit
+    onOpenExportSheet: () -> Unit,
+    onQuickShare: () -> Unit
 ) {
     // 1. Track Info + Waveform + Transport
     Card(
@@ -800,44 +853,169 @@ private fun StudioMixerContent(
         )
     }
 
-    // 4. Export Action
-    val exportLabel = if (state.activePreset == MixPreset.INSTRUMENTS_ONLY) {
-        "Export Instrumental (.wav)"
+    // 4. Export & Share Actions
+    if (state.isExporting) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = StudioSurfaceElevated,
+            border = BorderStroke(1.dp, CyanInstrument.copy(alpha = 0.5f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+                modifier = Modifier.fillMaxSize()
+            ) {
+                CircularProgressIndicator(
+                    color = CyanInstrument,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = state.exportStatusLabel ?: "Exporting audio...",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = CyanInstrument
+                )
+            }
+        }
     } else {
-        "Export Current Mix (.wav)"
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            OutlinedButton(
+                onClick = onOpenExportSheet,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, CyanInstrument.copy(alpha = 0.55f)),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = StudioSurfaceElevated,
+                    contentColor = CyanInstrument
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(54.dp)
+            ) {
+                Icon(
+                    imageVector = StudioIcons.Download,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Export Mix",
+                    style = MaterialTheme.typography.titleMedium
+                )
+            }
+
+            Button(
+                onClick = onQuickShare,
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = CyanInstrument,
+                    contentColor = Color(0xFF042F38)
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(54.dp)
+            ) {
+                Icon(
+                    imageVector = StudioIcons.Share,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Share M4A",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
     }
-    Button(
-        onClick = onExportMix,
-        enabled = !state.isExporting,
-        shape = RoundedCornerShape(16.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = StudioSurfaceElevated,
-            contentColor = CyanInstrument
-        ),
-        border = BorderStroke(1.dp, CyanInstrument.copy(alpha = 0.5f)),
+}
+
+@Composable
+private fun ExportMixSheetContent(
+    stems: SeparatedStems,
+    selectedFormat: ExportFormat,
+    onSelectFormat: (ExportFormat) -> Unit,
+    onSaveToDevice: () -> Unit,
+    onShare: () -> Unit
+) {
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .height(54.dp)
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 32.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (state.isExporting) {
-            CircularProgressIndicator(
-                color = CyanInstrument,
-                strokeWidth = 2.dp,
-                modifier = Modifier.size(18.dp)
+        Text(
+            text = "Export or Share Mix",
+            style = MaterialTheme.typography.titleLarge,
+            color = TextPrimary
+        )
+        Text(
+            text = "Renders your current fader levels, mutes, and solo settings for \"${stems.title}\".",
+            style = MaterialTheme.typography.bodyMedium,
+            color = TextSecondary
+        )
+
+        ExportFormat.entries.forEach { format ->
+            val estSize = formatBytes(format.estimateBytes(stems.durationMs, stems.sampleRate))
+            EngineOptionRow(
+                title = "${format.title} • ~$estSize",
+                description = format.subtitle,
+                selected = selectedFormat == format,
+                onClick = { onSelectFormat(format) }
             )
-            Spacer(modifier = Modifier.width(10.dp))
-            Text("Exporting WAV...", style = MaterialTheme.typography.titleMedium)
-        } else {
-            Icon(
-                imageVector = StudioIcons.Download,
-                contentDescription = null,
-                modifier = Modifier.size(20.dp)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = exportLabel,
-                style = MaterialTheme.typography.titleMedium
-            )
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            OutlinedButton(
+                onClick = onSaveToDevice,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, CyanInstrument.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(50.dp)
+            ) {
+                Icon(
+                    imageVector = StudioIcons.Download,
+                    contentDescription = null,
+                    tint = CyanInstrument,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Save File", color = CyanInstrument, fontWeight = FontWeight.SemiBold)
+            }
+
+            Button(
+                onClick = onShare,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = CyanInstrument,
+                    contentColor = Color(0xFF042F38)
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(50.dp)
+            ) {
+                Icon(
+                    imageVector = StudioIcons.Share,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Share", fontWeight = FontWeight.Bold)
+            }
         }
     }
 }

@@ -6,8 +6,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.stemsolo.app.audio.AacM4aCodec
 import com.stemsolo.app.audio.AudioDecoder
+import com.stemsolo.app.audio.AudioExporter
 import com.stemsolo.app.audio.DecodedAudio
 import com.stemsolo.app.audio.EnginePreference
+import com.stemsolo.app.audio.ExportFormat
 import com.stemsolo.app.audio.MixPreset
 import com.stemsolo.app.audio.SavedTrack
 import com.stemsolo.app.audio.SeparatedStems
@@ -15,7 +17,6 @@ import com.stemsolo.app.audio.SeparationProgress
 import com.stemsolo.app.audio.SeparationStage
 import com.stemsolo.app.audio.StemType
 import com.stemsolo.app.audio.TrackLibraryRepository
-import com.stemsolo.app.audio.WavFileWriter
 import com.stemsolo.app.ml.ModelRepository
 import com.stemsolo.app.ml.TFLiteModelSource
 import com.stemsolo.app.service.StemSessionHolder
@@ -30,6 +31,12 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+
+data class ShareAudioPayload(
+    val uri: Uri,
+    val mimeType: String,
+    val fileName: String
+)
 
 data class StemSoloUiState(
     val isProcessing: Boolean = false,
@@ -50,6 +57,8 @@ data class StemSoloUiState(
     val isImportedModel: Boolean = false,
     val enginePreference: EnginePreference = EnginePreference.AUTO,
     val isExporting: Boolean = false,
+    val exportStatusLabel: String? = null,
+    val pendingShare: ShareAudioPayload? = null,
     val errorMessage: String? = null,
     val statusMessage: String? = null
 ) {
@@ -526,41 +535,89 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun exportCurrentMix(destinationUri: Uri) {
+    fun exportCurrentMix(destinationUri: Uri, format: ExportFormat) {
         val state = _uiState.value
         val currentStems = state.stems ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(isExporting = true, errorMessage = null) }
+            _uiState.update {
+                it.copy(
+                    isExporting = true,
+                    exportStatusLabel = "Exporting ${format.extension.uppercase()}...",
+                    errorMessage = null
+                )
+            }
             try {
-                val stemsWithGains = currentStems.orderedStems.mapNotNull { type ->
-                    val file = currentStems.stemFiles[type] ?: return@mapNotNull null
-                    file to state.effectiveGain(type)
-                }
-                val contentResolver = appContext.contentResolver
-                contentResolver.openOutputStream(destinationUri)?.use { out ->
-                    WavFileWriter.writeMixedPcm16Files(
-                        outputStream = out,
-                        stemsWithGains = stemsWithGains,
-                        frameCount = currentStems.frameCount,
-                        sampleRate = currentStems.sampleRate
-                    )
-                } ?: throw IllegalStateException("Could not open destination file for writing.")
-
+                val stemsWithGains = activeStemsWithGains(state, currentStems)
+                AudioExporter.exportToUri(
+                    context = appContext,
+                    stemsWithGains = stemsWithGains,
+                    frameCount = currentStems.frameCount,
+                    sampleRate = currentStems.sampleRate,
+                    format = format,
+                    destinationUri = destinationUri
+                )
                 _uiState.update {
                     it.copy(
                         isExporting = false,
-                        statusMessage = "Mix WAV exported successfully!"
+                        exportStatusLabel = null,
+                        statusMessage = "Saved ${format.extension.uppercase()} successfully!"
                     )
                 }
             } catch (e: Throwable) {
                 _uiState.update {
                     it.copy(
                         isExporting = false,
-                        errorMessage = e.message ?: "Failed to export WAV."
+                        exportStatusLabel = null,
+                        errorMessage = e.message ?: "Failed to export ${format.extension.uppercase()}."
                     )
                 }
             }
         }
+    }
+
+    fun shareCurrentMix(format: ExportFormat = ExportFormat.M4A) {
+        val state = _uiState.value
+        val currentStems = state.stems ?: return
+        val fileName = suggestedExportFilename(format)
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update {
+                it.copy(
+                    isExporting = true,
+                    exportStatusLabel = "Preparing ${format.extension.uppercase()} to share...",
+                    errorMessage = null
+                )
+            }
+            try {
+                val stemsWithGains = activeStemsWithGains(state, currentStems)
+                val shareUri = AudioExporter.prepareShareUri(
+                    context = appContext,
+                    stemsWithGains = stemsWithGains,
+                    frameCount = currentStems.frameCount,
+                    sampleRate = currentStems.sampleRate,
+                    format = format,
+                    fileName = fileName
+                )
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        exportStatusLabel = null,
+                        pendingShare = ShareAudioPayload(shareUri, format.mimeType, fileName)
+                    )
+                }
+            } catch (e: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        exportStatusLabel = null,
+                        errorMessage = e.message ?: "Failed to prepare audio for sharing."
+                    )
+                }
+            }
+        }
+    }
+
+    fun consumePendingShare() {
+        _uiState.update { it.copy(pendingShare = null) }
     }
 
     fun clearError() {
@@ -571,7 +628,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(statusMessage = null) }
     }
 
-    fun suggestedExportFilename(): String {
+    fun suggestedExportFilename(format: ExportFormat = ExportFormat.M4A): String {
         val state = _uiState.value
         val title = state.stems?.title ?: "track"
         val clean = title.replace(Regex("[^a-zA-Z0-9._ -]"), "").trim().ifEmpty { "track" }
@@ -584,7 +641,17 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
             MixPreset.ORIGINAL -> "original"
             null -> state.soloStem?.key ?: "mix"
         }
-        return "${clean}_${suffix}.wav"
+        return "${clean}_${suffix}.${format.extension}"
+    }
+
+    private fun activeStemsWithGains(
+        state: StemSoloUiState,
+        stems: SeparatedStems
+    ): List<Pair<File, Float>> {
+        return stems.orderedStems.mapNotNull { type ->
+            val file = stems.stemFiles[type] ?: return@mapNotNull null
+            file to state.effectiveGain(type)
+        }
     }
 
     private fun applyMixerState(
