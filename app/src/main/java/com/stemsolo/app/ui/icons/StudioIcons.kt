@@ -465,6 +465,24 @@ object StudioIcons {
         }
     }
 
+    val SkipPrevious: ImageVector by lazy {
+        icon("SkipPrevious") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(6f, 6f); horizontalLineTo(8.2f); verticalLineTo(18f); horizontalLineTo(6f); close()
+                moveTo(18f, 6f); lineTo(9.5f, 12f); lineTo(18f, 18f); close()
+            }
+        }
+    }
+
+    val SkipNext: ImageVector by lazy {
+        icon("SkipNext") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(15.8f, 6f); horizontalLineTo(18f); verticalLineTo(18f); horizontalLineTo(15.8f); close()
+                moveTo(6f, 6f); lineTo(14.5f, 12f); lineTo(6f, 18f); close()
+            }
+        }
+    }
+
     private inline fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector {
         return ImageVector.Builder(
             name = name,

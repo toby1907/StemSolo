@@ -94,6 +94,7 @@ import com.stemsolo.app.audio.LibraryFilter
 import com.stemsolo.app.audio.MixPreset
 import com.stemsolo.app.audio.PracticeMath
 import com.stemsolo.app.audio.RecordingAlignment
+import com.stemsolo.app.audio.RepeatMode
 import com.stemsolo.app.audio.SavedTrack
 import com.stemsolo.app.audio.SeparatedStems
 import com.stemsolo.app.audio.SeparationProgress
@@ -361,8 +362,10 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                         progressFraction = if (state.durationMs > 0L) {
                             (state.positionMs.toFloat() / state.durationMs).coerceIn(0f, 1f)
                         } else 0f,
+                        hasMultipleTracks = state.savedTracks.size > 1,
                         onOpenStudio = { activeDestination = AppDestination.STUDIO },
-                        onTogglePlayPause = handlePlayPause
+                        onTogglePlayPause = handlePlayPause,
+                        onSkipNext = viewModel::skipToNextTrack
                     )
                 }
 
@@ -472,6 +475,9 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                                 onSeekFraction = viewModel::seekToFraction,
                                 onSkipBack = { viewModel.skipByMs(-10_000L) },
                                 onSkipForward = { viewModel.skipByMs(10_000L) },
+                                onPreviousTrack = viewModel::skipToPreviousTrack,
+                                onNextTrack = viewModel::skipToNextTrack,
+                                onCycleRepeatMode = viewModel::cycleRepeatMode,
                                 onSelectPreset = viewModel::selectPreset,
                                 onStemVolumeChange = viewModel::setStemVolume,
                                 onToggleStemMute = viewModel::toggleStemMute,
@@ -739,8 +745,10 @@ private fun MiniPlayerBar(
     title: String,
     isPlaying: Boolean,
     progressFraction: Float,
+    hasMultipleTracks: Boolean,
     onOpenStudio: () -> Unit,
-    onTogglePlayPause: () -> Unit
+    onTogglePlayPause: () -> Unit,
+    onSkipNext: () -> Unit
 ) {
     Surface(
         color = StudioSurfaceElevated,
@@ -807,6 +815,20 @@ private fun MiniPlayerBar(
                         modifier = Modifier.size(18.dp)
                     )
                 }
+                if (hasMultipleTracks) {
+                    Spacer(modifier = Modifier.width(4.dp))
+                    IconButton(
+                        onClick = onSkipNext,
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = StudioIcons.SkipNext,
+                            contentDescription = "Next song",
+                            tint = TextPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
             }
         }
     }
@@ -823,6 +845,9 @@ private fun StudioWorkspace(
     onSeekFraction: (Float) -> Unit,
     onSkipBack: () -> Unit,
     onSkipForward: () -> Unit,
+    onPreviousTrack: () -> Unit,
+    onNextTrack: () -> Unit,
+    onCycleRepeatMode: () -> Unit,
     onSelectPreset: (MixPreset) -> Unit,
     onStemVolumeChange: (StemType, Float) -> Unit,
     onToggleStemMute: (StemType) -> Unit,
@@ -878,7 +903,10 @@ private fun StudioWorkspace(
             onTogglePlayPause = onTogglePlayPause,
             onSeekFraction = onSeekFraction,
             onSkipBack = onSkipBack,
-            onSkipForward = onSkipForward
+            onSkipForward = onSkipForward,
+            onPreviousTrack = onPreviousTrack,
+            onNextTrack = onNextTrack,
+            onCycleRepeatMode = onCycleRepeatMode
         )
 
         // 2. Focused 3-Mode Studio Segmented Bar (Mixer | Practice | Sing)
@@ -967,7 +995,10 @@ private fun CompactPlayerDeck(
     onTogglePlayPause: () -> Unit,
     onSeekFraction: (Float) -> Unit,
     onSkipBack: () -> Unit,
-    onSkipForward: () -> Unit
+    onSkipForward: () -> Unit,
+    onPreviousTrack: () -> Unit,
+    onNextTrack: () -> Unit,
+    onCycleRepeatMode: () -> Unit
 ) {
     Card(
         shape = RoundedCornerShape(20.dp),
@@ -1071,8 +1102,10 @@ private fun CompactPlayerDeck(
 
             Spacer(modifier = Modifier.height(6.dp))
 
+            // Timestamp + Repeat Mode / Queue Position Row
             Row(
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
@@ -1082,74 +1115,43 @@ private fun CompactPlayerDeck(
                     modifier = Modifier.width(42.dp)
                 )
 
-                Row(
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    IconButton(
-                        onClick = onSkipBack,
-                        modifier = Modifier.size(40.dp)
-                    ) {
-                        Icon(
-                            imageVector = StudioIcons.Rewind10,
-                            contentDescription = "Back 10 seconds",
-                            tint = TextPrimary,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
+                val repeatAccent = when (state.repeatMode) {
+                    RepeatMode.ALL -> CyanInstrument
+                    RepeatMode.ONE -> EmeraldSuccess
+                    RepeatMode.OFF -> TextMuted
+                }
+                val trackIndex = state.activeTrackId?.let { id ->
+                    state.savedTracks.indexOfFirst { it.id == id }
+                } ?: -1
+                val queueSuffix = if (state.savedTracks.size > 1 && trackIndex >= 0) {
+                    " • ${trackIndex + 1}/${state.savedTracks.size}"
+                } else ""
 
-                    Spacer(modifier = Modifier.width(12.dp))
-
-                    val animatedMaster by animateFloatAsState(
-                        targetValue = if (state.isPlaying) state.masterLevel else 0f,
-                        animationSpec = tween(durationMillis = 90),
-                        label = "masterHalo"
+                Surface(
+                    onClick = onCycleRepeatMode,
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (state.repeatMode == RepeatMode.OFF) StudioSurfaceElevated else repeatAccent.copy(alpha = 0.14f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (state.repeatMode == RepeatMode.OFF) StudioOutline else repeatAccent.copy(alpha = 0.5f)
                     )
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier.size(58.dp)
-                    ) {
-                        if (animatedMaster > 0.02f) {
-                            Box(
-                                modifier = Modifier
-                                    .size((48f + animatedMaster * 10f).dp)
-                                    .clip(CircleShape)
-                                    .background(CyanInstrument.copy(alpha = (animatedMaster * 0.28f).coerceIn(0f, 0.3f)))
-                            )
-                        }
-                        FilledIconButton(
-                            onClick = onTogglePlayPause,
-                            shape = CircleShape,
-                            colors = IconButtonDefaults.filledIconButtonColors(
-                                containerColor = if (state.isRecording) CoralVocal else CyanInstrument,
-                                contentColor = if (state.isRecording) Color.White else Color(0xFF042F38)
-                            ),
-                            modifier = Modifier.size(48.dp)
-                        ) {
-                            Icon(
-                                imageVector = when {
-                                    state.isRecording -> StudioIcons.StopSquare
-                                    state.isPlaying -> StudioIcons.Pause
-                                    else -> StudioIcons.Play
-                                },
-                                contentDescription = if (state.isPlaying) "Pause" else "Play",
-                                modifier = Modifier.size(24.dp)
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.width(12.dp))
-
-                    IconButton(
-                        onClick = onSkipForward,
-                        modifier = Modifier.size(40.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         Icon(
-                            imageVector = StudioIcons.Forward10,
-                            contentDescription = "Forward 10 seconds",
-                            tint = TextPrimary,
-                            modifier = Modifier.size(22.dp)
+                            imageVector = StudioIcons.RepeatLoop,
+                            contentDescription = "Cycle repeat mode",
+                            tint = repeatAccent,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "${state.repeatMode.shortLabel}$queueSuffix",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = repeatAccent
                         )
                     }
                 }
@@ -1162,6 +1164,104 @@ private fun CompactPlayerDeck(
                         text = formatTime(state.durationMs),
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSecondary
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // Symmetrical Studio Transport Row: Prev • -10s • Play/Pause • +10s • Next
+            val canSkipTracks = !state.isRecording && state.savedTracks.isNotEmpty()
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                IconButton(
+                    onClick = onPreviousTrack,
+                    enabled = canSkipTracks,
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Icon(
+                        imageVector = StudioIcons.SkipPrevious,
+                        contentDescription = "Previous song",
+                        tint = if (canSkipTracks) TextPrimary else TextMuted,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = onSkipBack,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = StudioIcons.Rewind10,
+                        contentDescription = "Back 10 seconds",
+                        tint = TextSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                val animatedMaster by animateFloatAsState(
+                    targetValue = if (state.isPlaying) state.masterLevel else 0f,
+                    animationSpec = tween(durationMillis = 90),
+                    label = "masterHalo"
+                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.size(56.dp)
+                ) {
+                    if (animatedMaster > 0.02f) {
+                        Box(
+                            modifier = Modifier
+                                .size((46f + animatedMaster * 10f).dp)
+                                .clip(CircleShape)
+                                .background(CyanInstrument.copy(alpha = (animatedMaster * 0.28f).coerceIn(0f, 0.3f)))
+                        )
+                    }
+                    FilledIconButton(
+                        onClick = onTogglePlayPause,
+                        shape = CircleShape,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = if (state.isRecording) CoralVocal else CyanInstrument,
+                            contentColor = if (state.isRecording) Color.White else Color(0xFF042F38)
+                        ),
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = when {
+                                state.isRecording -> StudioIcons.StopSquare
+                                state.isPlaying -> StudioIcons.Pause
+                                else -> StudioIcons.Play
+                            },
+                            contentDescription = if (state.isPlaying) "Pause" else "Play",
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = onSkipForward,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = StudioIcons.Forward10,
+                        contentDescription = "Forward 10 seconds",
+                        tint = TextSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = onNextTrack,
+                    enabled = canSkipTracks,
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Icon(
+                        imageVector = StudioIcons.SkipNext,
+                        contentDescription = "Next song",
+                        tint = if (canSkipTracks) TextPrimary else TextMuted,
+                        modifier = Modifier.size(22.dp)
                     )
                 }
             }

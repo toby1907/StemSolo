@@ -103,6 +103,12 @@ class StemAudioPlayer {
     @Volatile
     private var vocalFxDirty: Boolean = false
 
+    @Volatile
+    private var repeatSingleTrack: Boolean = false
+
+    @Volatile
+    var onTrackCompleted: (() -> Unit)? = null
+
     private val _playbackState = MutableStateFlow(PlaybackState())
     val playbackState: StateFlow<PlaybackState> = _playbackState.asStateFlow()
 
@@ -142,6 +148,10 @@ class StemAudioPlayer {
     fun setVocalFxSettings(settings: VocalFxSettings) {
         vocalFxSettings = settings
         vocalFxDirty = true
+    }
+
+    fun setRepeatSingleTrack(enabled: Boolean) {
+        repeatSingleTrack = enabled
     }
 
     fun setPlaybackSpeed(speed: Float) {
@@ -376,6 +386,15 @@ class StemAudioPlayer {
                         frameCursor.set(lStart)
                         continue
                     }
+                    if (repeatSingleTrack) {
+                        for (s in 0 until stemCount) {
+                            rafs[s]?.seek(0L)
+                        }
+                        vocalFx.reset()
+                        frameCursor.set(0)
+                        _playbackState.value = _playbackState.value.copy(positionMs = 0L)
+                        continue
+                    }
                     shouldPlay = false
                     frameCursor.set(0)
                     _playbackState.value = _playbackState.value.copy(
@@ -385,6 +404,7 @@ class StemAudioPlayer {
                         masterLevel = 0f,
                         vocalTakeLevel = 0f
                     )
+                    onTrackCompleted?.invoke()
                     break
                 }
 

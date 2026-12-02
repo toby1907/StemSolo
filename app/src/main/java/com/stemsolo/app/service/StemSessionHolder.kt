@@ -36,6 +36,12 @@ object StemSessionHolder {
     @Volatile
     var cancelSeparationCallback: (() -> Unit)? = null
 
+    @Volatile
+    var skipPreviousCallback: (() -> Boolean)? = null
+
+    @Volatile
+    var skipNextCallback: (() -> Boolean)? = null
+
     private val _sessionState = MutableStateFlow(BackgroundSessionState())
     val sessionState: StateFlow<BackgroundSessionState> = _sessionState.asStateFlow()
 
@@ -75,4 +81,8 @@ object StemSessionHolder {
     fun requestCancelSeparation() {
         cancelSeparationCallback?.invoke()
     }
+
+    fun requestSkipPrevious(): Boolean = skipPreviousCallback?.invoke() == true
+
+    fun requestSkipNext(): Boolean = skipNextCallback?.invoke() == true
 }

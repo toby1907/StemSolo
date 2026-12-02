@@ -12,8 +12,11 @@ import com.stemsolo.app.audio.EnginePreference
 import com.stemsolo.app.audio.ExportFormat
 import com.stemsolo.app.audio.LibraryFilter
 import com.stemsolo.app.audio.MixPreset
+import com.stemsolo.app.audio.PlaybackQueue
 import com.stemsolo.app.audio.PracticeMath
+import com.stemsolo.app.audio.QueueNavigationResult
 import com.stemsolo.app.audio.RecordingAlignment
+import com.stemsolo.app.audio.RepeatMode
 import com.stemsolo.app.audio.SavedTrack
 import com.stemsolo.app.audio.SeparatedStems
 import com.stemsolo.app.audio.SeparationProgress
@@ -87,6 +90,7 @@ data class StemSoloUiState(
     val loopStartMs: Long? = null,
     val loopEndMs: Long? = null,
     val isLoopEnabled: Boolean = false,
+    val repeatMode: RepeatMode = RepeatMode.ALL,
     val stemVolumes: Map<StemType, Float> = defaultInstrumentalVolumes(),
     val mutedStems: Set<StemType> = emptySet(),
     val soloStem: StemType? = null,
@@ -166,6 +170,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
     private var playbackStartedForRecording = false
     private var settingsPersistJob: Job? = null
     private var lyricsSearchJob: Job? = null
+    private var trackSwitchJob: Job? = null
 
     private var cachedDecodedAudio: DecodedAudio? = null
 
@@ -174,6 +179,24 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
 
     init {
         StemSessionHolder.cancelSeparationCallback = { cancelSeparation() }
+        StemSessionHolder.skipPreviousCallback = {
+            if (_uiState.value.stems != null && !_uiState.value.isProcessing) {
+                skipToPreviousTrack()
+                true
+            } else {
+                false
+            }
+        }
+        StemSessionHolder.skipNextCallback = {
+            if (_uiState.value.stems != null && !_uiState.value.isProcessing) {
+                skipToNextTrack()
+                true
+            } else {
+                false
+            }
+        }
+        player.setRepeatSingleTrack(_uiState.value.repeatMode == RepeatMode.ONE)
+        player.onTrackCompleted = { handleTrackCompleted() }
         restoreFromActiveSession()
         refreshModelInfo()
         refreshLibrary()
@@ -329,7 +352,11 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun openSavedTrack(track: SavedTrack) {
+    fun openSavedTrack(
+        track: SavedTrack,
+        autoPlay: Boolean = false,
+        preservePreset: Boolean = false
+    ) {
         if (_uiState.value.isProcessing) return
         if (track.stemFiles.values.any { !it.exists() }) {
             _uiState.update { it.copy(errorMessage = "Saved audio files for '${track.title}' are missing.") }
@@ -337,10 +364,17 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
             return
         }
 
+        val previousPreset = if (preservePreset) {
+            _uiState.value.activePreset ?: MixPreset.INSTRUMENTS_ONLY
+        } else {
+            MixPreset.INSTRUMENTS_ONLY
+        }
+
+        trackSwitchJob?.cancel()
         player.pause()
         discardVocalTakeInternal()
-        viewModelScope.launch(Dispatchers.IO) {
-            if (track.isCompressed) {
+        trackSwitchJob = StemSessionHolder.workScope.launch(Dispatchers.IO) {
+            if (track.isCompressed && !autoPlay) {
                 val loadProg = SeparationProgress(
                     stage = SeparationStage.DECODING,
                     fraction = 0.5f,
@@ -354,11 +388,14 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                 val playableStems = libraryRepository.prepareForPlayback(track, playbackCacheDir)
                 val restoredVocal = libraryRepository.loadVocalTakeForPlayback(track.id, recordingCacheDir)
                 val restoredLyrics = libraryRepository.loadLyrics(track.id)
-                val initialVolumes = StemSoloUiState.defaultInstrumentalVolumes()
+                val initialVolumes = volumesForPreset(previousPreset)
+                val mixLabel = mixLabelFor(playableStems.orderedStems, initialVolumes, previousPreset, solo = null)
+
                 player.load(playableStems)
                 player.setStemGains(initialVolumes)
                 player.setPlaybackSpeed(1.0f)
                 player.setPitchSemitones(0)
+                player.setRepeatSingleTrack(_uiState.value.repeatMode == RepeatMode.ONE)
                 if (restoredVocal != null) {
                     player.setVocalTake(restoredVocal.take)
                     player.setVocalTakeGain(restoredVocal.gain)
@@ -367,7 +404,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                 }
                 StemSessionHolder.updatePlaybackSpeed(1.0f)
                 StemSessionHolder.updateProcessing(false)
-                StemSessionHolder.updateActiveStems(playableStems, mixLabel = "Instruments Only")
+                StemSessionHolder.updateActiveStems(playableStems, mixLabel = mixLabel)
 
                 _uiState.update {
                     it.copy(
@@ -386,7 +423,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                         stemVolumes = initialVolumes,
                         mutedStems = emptySet(),
                         soloStem = null,
-                        activePreset = MixPreset.INSTRUMENTS_ONLY,
+                        activePreset = previousPreset,
                         vocalTake = restoredVocal?.take,
                         vocalTakeGain = restoredVocal?.gain ?: 1.0f,
                         isVocalTakeMuted = false,
@@ -395,7 +432,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                         lyrics = restoredLyrics,
                         isSyncingLyrics = false,
                         syncCursorIndex = 0,
-                        statusMessage = if (restoredVocal != null) {
+                        statusMessage = if (!autoPlay && restoredVocal != null) {
                             "Restored saved vocal take (${formatElapsed(restoredVocal.take.durationMs)})"
                         } else {
                             null
@@ -403,6 +440,13 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                         errorMessage = null
                     )
                 }
+
+                if (autoPlay) {
+                    player.play()
+                    StemSoloService.startOrSync(appContext)
+                }
+            } catch (_: CancellationException) {
+                StemSessionHolder.updateProcessing(false)
             } catch (e: Throwable) {
                 StemSessionHolder.updateProcessing(false)
                 _uiState.update {
@@ -414,6 +458,86 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+    }
+
+    fun cycleRepeatMode() {
+        val nextMode = _uiState.value.repeatMode.next()
+        player.setRepeatSingleTrack(nextMode == RepeatMode.ONE && !_uiState.value.isRecording)
+        _uiState.update {
+            it.copy(
+                repeatMode = nextMode,
+                statusMessage = nextMode.label
+            )
+        }
+    }
+
+    fun skipToNextTrack() {
+        val state = _uiState.value
+        if (state.isProcessing || state.isRecording) return
+        val tracks = state.savedTracks
+        val action = PlaybackQueue.resolveManualNext(
+            trackIds = tracks.map { it.id },
+            currentTrackId = state.activeTrackId,
+            repeatMode = state.repeatMode
+        )
+        executeQueueAction(action, tracks, autoPlay = true)
+    }
+
+    fun skipToPreviousTrack() {
+        val state = _uiState.value
+        if (state.isProcessing || state.isRecording) return
+        val tracks = state.savedTracks
+        val action = PlaybackQueue.resolveManualPrevious(
+            trackIds = tracks.map { it.id },
+            currentTrackId = state.activeTrackId,
+            positionMs = state.positionMs
+        )
+        executeQueueAction(action, tracks, autoPlay = true)
+    }
+
+    private fun handleTrackCompleted() {
+        val state = _uiState.value
+        if (state.isProcessing || state.isRecording) return
+        val tracks = state.savedTracks
+        val action = PlaybackQueue.resolveOnTrackComplete(
+            trackIds = tracks.map { it.id },
+            currentTrackId = state.activeTrackId,
+            repeatMode = state.repeatMode
+        )
+        executeQueueAction(action, tracks, autoPlay = true)
+    }
+
+    private fun executeQueueAction(
+        action: QueueNavigationResult,
+        tracks: List<SavedTrack>,
+        autoPlay: Boolean
+    ) {
+        when (action) {
+            is QueueNavigationResult.PlayTrack -> {
+                val target = tracks.firstOrNull { it.id == action.trackId } ?: return
+                openSavedTrack(target, autoPlay = autoPlay, preservePreset = true)
+            }
+            QueueNavigationResult.RestartCurrent -> {
+                player.seekToMs(0L)
+                StemSessionHolder.notifySeeked()
+                if (autoPlay && !player.playbackState.value.isPlaying) {
+                    player.play()
+                    StemSoloService.startOrSync(appContext)
+                }
+            }
+            QueueNavigationResult.Stop -> {
+                // Player already stopped cleanly at EOF
+            }
+        }
+    }
+
+    private fun volumesForPreset(preset: MixPreset): Map<StemType, Float> = when (preset) {
+        MixPreset.INSTRUMENTS_ONLY -> StemSoloUiState.defaultInstrumentalVolumes()
+        MixPreset.ORIGINAL -> StemType.entries.associateWith { 1f }
+        MixPreset.VOCALS_ONLY -> StemType.entries.associateWith { if (it == StemType.VOCALS) 1f else 0f }
+        MixPreset.DRUMS_ONLY -> StemType.entries.associateWith { if (it == StemType.DRUMS) 1f else 0f }
+        MixPreset.BASS_ONLY -> StemType.entries.associateWith { if (it == StemType.BASS) 1f else 0f }
+        MixPreset.OTHER_ONLY -> StemType.entries.associateWith { if (it == StemType.OTHER) 1f else 0f }
     }
 
     fun deleteSavedTrack(track: SavedTrack) {
@@ -600,6 +724,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
 
         val startFrame = player.currentFrame()
         playbackStartedForRecording = false
+        player.setRepeatSingleTrack(false)
         player.setVocalTakeMutedForRecording(true)
 
         val started = vocalRecorder.start(
@@ -630,6 +755,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             val take = vocalRecorder.stopAndFinalize()
             player.setVocalTakeMutedForRecording(false)
+            player.setRepeatSingleTrack(_uiState.value.repeatMode == RepeatMode.ONE)
             if (take != null) {
                 val state = _uiState.value
                 player.setVocalTake(take)
