@@ -499,7 +499,10 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                                 onVocalReverbChange = viewModel::setVocalReverbMix,
                                 onVocalClarityChange = viewModel::setVocalClarity,
                                 onVocalCompressionChange = viewModel::setVocalCompression,
+                                onVocalDeEsserChange = viewModel::setVocalDeEsser,
+                                onVocalDoublerChange = viewModel::setVocalDoubler,
                                 onToggleVocalMixGlue = viewModel::toggleVocalMixGlue,
+                                onSelectVocalTake = viewModel::selectVocalTake,
                                 onAuditionVocalTake = viewModel::auditionVocalTakeFromStart,
                                 onDiscardVocalTake = viewModel::discardVocalTake,
                                 onOpenOnlineLyricsSearch = {
@@ -871,7 +874,10 @@ private fun StudioWorkspace(
     onVocalReverbChange: (Float) -> Unit,
     onVocalClarityChange: (Float) -> Unit,
     onVocalCompressionChange: (Float) -> Unit,
+    onVocalDeEsserChange: (Float) -> Unit,
+    onVocalDoublerChange: (Float) -> Unit,
     onToggleVocalMixGlue: () -> Unit,
+    onSelectVocalTake: (String) -> Unit,
     onAuditionVocalTake: () -> Unit,
     onDiscardVocalTake: () -> Unit,
     onOpenOnlineLyricsSearch: () -> Unit,
@@ -967,7 +973,10 @@ private fun StudioWorkspace(
                         onVocalReverbChange = onVocalReverbChange,
                         onVocalClarityChange = onVocalClarityChange,
                         onVocalCompressionChange = onVocalCompressionChange,
+                        onVocalDeEsserChange = onVocalDeEsserChange,
+                        onVocalDoublerChange = onVocalDoublerChange,
                         onToggleVocalMixGlue = onToggleVocalMixGlue,
+                        onSelectVocalTake = onSelectVocalTake,
                         onAuditionVocalTake = onAuditionVocalTake,
                         onDiscardVocalTake = onDiscardVocalTake,
                         onOpenOnlineLyricsSearch = onOpenOnlineLyricsSearch,
@@ -1761,7 +1770,10 @@ private fun SingSubTabContent(
     onVocalReverbChange: (Float) -> Unit,
     onVocalClarityChange: (Float) -> Unit,
     onVocalCompressionChange: (Float) -> Unit,
+    onVocalDeEsserChange: (Float) -> Unit,
+    onVocalDoublerChange: (Float) -> Unit,
     onToggleVocalMixGlue: () -> Unit,
+    onSelectVocalTake: (String) -> Unit,
     onAuditionVocalTake: () -> Unit,
     onDiscardVocalTake: () -> Unit,
     onOpenOnlineLyricsSearch: () -> Unit,
@@ -1879,7 +1891,9 @@ private fun SingSubTabContent(
                 Text(
                     text = when {
                         state.isRecording -> "Stop Recording"
-                        hasTake -> "Re-record from ${formatTime(state.positionMs)}"
+                        state.vocalTakes.size >= com.stemsolo.app.audio.TrackLibraryRepository.MAX_VOCAL_TAKES ->
+                            "Record New Take (Replaces Oldest)"
+                        hasTake -> "Record Take ${state.vocalTakes.size + 1} from ${formatTime(state.positionMs)}"
                         else -> "Record Vocals from ${formatTime(state.positionMs)}"
                     },
                     style = MaterialTheme.typography.titleSmall,
@@ -1908,7 +1922,11 @@ private fun SingSubTabContent(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "My Vocals",
+                            text = if (state.vocalTakes.size > 1) {
+                                "My Vocals • ${state.vocalTake!!.label}"
+                            } else {
+                                "My Vocals"
+                            },
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = TextPrimary
@@ -1936,6 +1954,27 @@ private fun SingSubTabContent(
                             tint = if (state.isVocalTakeMuted) TextMuted else CoralVocal,
                             modifier = Modifier.size(18.dp)
                         )
+                    }
+                }
+
+                // Multi-Take A/B Switcher Pills (instant live hot-swap while playing!)
+                if (state.vocalTakes.size > 1) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                    ) {
+                        state.vocalTakes.forEach { takeItem ->
+                            val isSelected = takeItem.id == state.vocalTake?.id
+                            PracticeChip(
+                                label = "${takeItem.label} (${formatTime(takeItem.durationMs)})",
+                                selected = isSelected,
+                                accent = CoralVocal,
+                                onClick = { onSelectVocalTake(takeItem.id) },
+                                modifier = Modifier.width(106.dp)
+                            )
+                        }
                     }
                 }
 
@@ -2083,6 +2122,22 @@ private fun SingSubTabContent(
                                 valueRange = 0f..1f,
                                 accent = EmeraldSuccess,
                                 onValueChange = onVocalCompressionChange
+                            )
+                            CompactFxSlider(
+                                label = "De-Esser (Smooth S/T)",
+                                valueText = "${(state.vocalFx.deEsser * 100).toInt()}%",
+                                value = state.vocalFx.deEsser,
+                                valueRange = 0f..1f,
+                                accent = AmberDrums,
+                                onValueChange = onVocalDeEsserChange
+                            )
+                            CompactFxSlider(
+                                label = "Vocal Doubler (Stereo Width)",
+                                valueText = "${(state.vocalFx.doubler * 100).toInt()}%",
+                                value = state.vocalFx.doubler,
+                                valueRange = 0f..1f,
+                                accent = CoralVocal,
+                                onValueChange = onVocalDoublerChange
                             )
                         }
                     }

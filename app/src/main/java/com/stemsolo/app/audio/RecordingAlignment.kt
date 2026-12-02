@@ -13,7 +13,9 @@ data class VocalTakeTrack(
     val startFrame: Int,
     /** Total stereo frames stored in [pcmFile]. */
     val frameCount: Int,
-    val sampleRate: Int
+    val sampleRate: Int,
+    val id: String = "take_1",
+    val label: String = "Take 1"
 ) {
     val durationMs: Long
         get() = if (sampleRate > 0) (frameCount.toLong() * 1000L) / sampleRate else 0L

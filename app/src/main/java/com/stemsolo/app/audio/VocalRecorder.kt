@@ -174,7 +174,10 @@ class VocalRecorder(private val recordingDir: File) {
      * Stops active recording, waits for the file flush to finish, and returns the finalized [VocalTakeTrack]
      * if any audio frames were captured.
      */
-    suspend fun stopAndFinalize(): VocalTakeTrack? {
+    suspend fun stopAndFinalize(
+        takeId: String = "take_${System.currentTimeMillis()}",
+        takeLabel: String = "Take 1"
+    ): VocalTakeTrack? {
         recordingActive = false
         recordJob?.join()
         recordJob = null
@@ -187,18 +190,13 @@ class VocalRecorder(private val recordingDir: File) {
             return null
         }
 
-        // Clean up older vocal take files in recordingDir
-        recordingDir.listFiles()?.forEach { candidate ->
-            if (candidate.absolutePath != file.absolutePath) {
-                candidate.delete()
-            }
-        }
-
         return VocalTakeTrack(
             pcmFile = file,
             startFrame = activeStartFrame,
             frameCount = frames,
-            sampleRate = activeSampleRate
+            sampleRate = activeSampleRate,
+            id = takeId,
+            label = takeLabel
         )
     }
 
