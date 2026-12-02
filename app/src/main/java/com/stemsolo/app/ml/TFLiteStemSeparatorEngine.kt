@@ -4,6 +4,7 @@ import android.content.Context
 import com.stemsolo.app.audio.DecodedAudio
 import com.stemsolo.app.audio.PcmFileIo
 import com.stemsolo.app.audio.SeparatedStems
+import com.stemsolo.app.audio.StemType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -78,7 +79,11 @@ class TFLiteStemSeparatorEngine(
             val (layout, declaredChunkFrames) = resolveInputLayout(rawShape)
             val engineLabel = "${modelSource.displayName} • XNNPACK"
             return if (layout == TensorLayout.SPECTROGRAM_4D) {
-                separateSpectrogram4D(interpreter, rawShape, audio, engineLabel, startMs, onProgress)
+                if (interpreter.outputTensorCount >= 4) {
+                    separateSpectrogram4D_FourStems(interpreter, rawShape, audio, engineLabel, startMs, onProgress)
+                } else {
+                    separateSpectrogram4D(interpreter, rawShape, audio, engineLabel, startMs, onProgress)
+                }
             } else {
                 separateWaveform(interpreter, layout, declaredChunkFrames, audio, engineLabel, startMs, onProgress)
             }
@@ -465,6 +470,416 @@ class TFLiteStemSeparatorEngine(
     }
 
     /**
+     * Parallel, low-memory 4-stem Spleeter spectrogram U-Net inference (`[1, 512, 1024, 2]`).
+     * Produces **Drums, Bass, Other, and Vocals** (deriving vocals as exact time-domain residual
+     * `orig - drums - bass - other` so all 4 stems sum cleanly back to the original mix).
+     */
+    private suspend fun separateSpectrogram4D_FourStems(
+        interpreter: Interpreter,
+        rawShape: IntArray,
+        audio: DecodedAudio,
+        engineLabel: String,
+        startMs: Long,
+        onProgress: (Float) -> Unit
+    ): SeparatedStems {
+        val patchFrames = if (rawShape[1] > 0) rawShape[1] else 512
+        val freqBins = if (rawShape[2] > 0) rawShape[2] else 1024
+        if (rawShape[0] != 1 || rawShape[1] <= 0 || rawShape[2] <= 0) {
+            interpreter.resizeInput(0, intArrayOf(1, patchFrames, freqBins, 2))
+            interpreter.allocateTensors()
+        }
+
+        val fftSize = 4096
+        val hopSize = 1024
+        val halfFft = fftSize / 2
+        val spectrumSize = halfFft + 1
+        val activeBins = min(freqBins, spectrumSize)
+        val fftPlan = FftPlan(fftSize)
+        val window = fftPlan.hannWindow
+
+        val totalSamples = audio.frameCount
+        val totalStftFrames = ((totalSamples + halfFft) / hopSize) + 1
+        val numPatches = ((totalStftFrames + patchFrames - 1) / patchFrames).coerceAtLeast(1)
+        val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+
+        val workDir = audio.pcmFile.parentFile ?: context.cacheDir
+        val stamp = System.currentTimeMillis()
+        val drumsFile = File(workDir, "drums_ai_$stamp.pcm")
+        val bassFile = File(workDir, "bass_ai_$stamp.pcm")
+        val otherFile = File(workDir, "other_ai_$stamp.pcm")
+        val voxFile = File(workDir, "vox_ai_$stamp.pcm")
+        workDir.listFiles { f ->
+            (f.name.startsWith("inst_") || f.name.startsWith("vox_") ||
+                f.name.startsWith("drums_") || f.name.startsWith("bass_") ||
+                f.name.startsWith("other_")) &&
+                f != drumsFile && f != bassFile && f != otherFile && f != voxFile
+        }?.forEach { it.delete() }
+
+        val outputCount = interpreter.outputTensorCount
+        val stemIndices = resolveFourStemOutputIndices(interpreter, outputCount)
+        val voxOutIdx = stemIndices[StemType.VOCALS]!!
+        val drumsOutIdx = stemIndices[StemType.DRUMS]!!
+        val bassOutIdx = stemIndices[StemType.BASS]!!
+        val otherOutIdx = stemIndices[StemType.OTHER]!!
+
+        val patchCells = patchFrames * spectrumSize
+        val patchLReal = FloatArray(patchCells)
+        val patchLImag = FloatArray(patchCells)
+        val patchRReal = FloatArray(patchCells)
+        val patchRImag = FloatArray(patchCells)
+
+        val tensorFloats = patchFrames * freqBins * 2
+        val tensorByteSize = tensorFloats * 4
+        val inputMagArray = FloatArray(tensorFloats)
+        val voxMagArray = FloatArray(tensorFloats)
+        val drumsMagArray = FloatArray(tensorFloats)
+        val bassMagArray = FloatArray(tensorFloats)
+        val otherMagArray = FloatArray(tensorFloats)
+
+        val inputByteBuf = ByteBuffer.allocateDirect(tensorByteSize).order(ByteOrder.nativeOrder())
+        val inputFloats = inputByteBuf.asFloatBuffer()
+        val outputByteBufs = Array(outputCount) {
+            ByteBuffer.allocateDirect(tensorByteSize).order(ByteOrder.nativeOrder())
+        }
+        val outputFloatBufs = Array(outputCount) { i -> outputByteBufs[i].asFloatBuffer() }
+
+        // Mini-batch buffers for 3 stems (16 frames * 4096 * 2 * 3 * 4 bytes ≈ 1.5 MB)
+        val ifftBatchSize = 16
+        val batchDrumsL = Array(ifftBatchSize) { FloatArray(fftSize) }
+        val batchDrumsR = Array(ifftBatchSize) { FloatArray(fftSize) }
+        val batchBassL = Array(ifftBatchSize) { FloatArray(fftSize) }
+        val batchBassR = Array(ifftBatchSize) { FloatArray(fftSize) }
+        val batchOtherL = Array(ifftBatchSize) { FloatArray(fftSize) }
+        val batchOtherR = Array(ifftBatchSize) { FloatArray(fftSize) }
+
+        val ringDrums = FloatArray(fftSize * 2)
+        val ringBass = FloatArray(fftSize * 2)
+        val ringOther = FloatArray(fftSize * 2)
+        val ringNorm = FloatArray(fftSize)
+
+        val patchAudioCapacity = patchFrames * hopSize + fftSize
+        val patchAudioBuf = FloatArray(patchAudioCapacity * 2)
+
+        val origReadBuf = ByteArray(hopSize * 4)
+        val drumsScratch = ByteArray(hopSize * 4)
+        val bassScratch = ByteArray(hopSize * 4)
+        val otherScratch = ByteArray(hopSize * 4)
+        val voxScratch = ByteArray(hopSize * 4)
+        var emittedFrames = 0
+
+        try {
+            BufferedInputStream(FileInputStream(audio.pcmFile), 64 * 1024).use { origIn ->
+                BufferedOutputStream(FileOutputStream(drumsFile), 64 * 1024).use { drumsOut ->
+                    BufferedOutputStream(FileOutputStream(bassFile), 64 * 1024).use { bassOut ->
+                        BufferedOutputStream(FileOutputStream(otherFile), 64 * 1024).use { otherOut ->
+                            BufferedOutputStream(FileOutputStream(voxFile), 64 * 1024).use { voxOut ->
+
+                                fun readExactBytes(dst: ByteArray, length: Int): Int {
+                                    var total = 0
+                                    while (total < length) {
+                                        val r = origIn.read(dst, total, length - total)
+                                        if (r <= 0) break
+                                        total += r
+                                    }
+                                    return total
+                                }
+
+                                fun putSample(buf: ByteArray, bp: Int, l: Int, r: Int) {
+                                    buf[bp] = (l and 0xFF).toByte()
+                                    buf[bp + 1] = ((l shr 8) and 0xFF).toByte()
+                                    buf[bp + 2] = (r and 0xFF).toByte()
+                                    buf[bp + 3] = ((r shr 8) and 0xFF).toByte()
+                                }
+
+                                fun emitRingRange(originSample: Int, count: Int) {
+                                    val startGlobal = originSample.coerceAtLeast(0)
+                                    val endGlobal = min(totalSamples, originSample + count)
+                                    val validCount = endGlobal - startGlobal
+                                    if (validCount <= 0) return
+
+                                    val startOffsetInRing = startGlobal - originSample
+                                    var emittedHere = 0
+                                    while (emittedHere < validCount) {
+                                        val chunk = min(hopSize, validCount - emittedHere)
+                                        val gotBytes = readExactBytes(origReadBuf, chunk * 4)
+                                        val actualFrames = min(chunk, gotBytes / 4)
+                                        if (actualFrames <= 0) break
+
+                                        var bp = 0
+                                        for (j in 0 until actualFrames) {
+                                            val ringIdx = startOffsetInRing + emittedHere + j
+                                            val invNorm = if (ringNorm[ringIdx] > 1e-6f) 1f / ringNorm[ringIdx] else 1f
+                                            val rPos = ringIdx * 2
+
+                                            val dL = ((ringDrums[rPos] * invNorm).coerceIn(-1f, 1f) * 32767f).roundToInt().coerceIn(-32768, 32767)
+                                            val dR = ((ringDrums[rPos + 1] * invNorm).coerceIn(-1f, 1f) * 32767f).roundToInt().coerceIn(-32768, 32767)
+                                            val bL = ((ringBass[rPos] * invNorm).coerceIn(-1f, 1f) * 32767f).roundToInt().coerceIn(-32768, 32767)
+                                            val bR = ((ringBass[rPos + 1] * invNorm).coerceIn(-1f, 1f) * 32767f).roundToInt().coerceIn(-32768, 32767)
+                                            val oL = ((ringOther[rPos] * invNorm).coerceIn(-1f, 1f) * 32767f).roundToInt().coerceIn(-32768, 32767)
+                                            val oR = ((ringOther[rPos + 1] * invNorm).coerceIn(-1f, 1f) * 32767f).roundToInt().coerceIn(-32768, 32767)
+
+                                            val origL = (origReadBuf[bp + 1].toInt() shl 8) or (origReadBuf[bp].toInt() and 0xFF)
+                                            val origR = (origReadBuf[bp + 3].toInt() shl 8) or (origReadBuf[bp + 2].toInt() and 0xFF)
+                                            val vL = (origL - dL - bL - oL).coerceIn(-32768, 32767)
+                                            val vR = (origR - dR - bR - oR).coerceIn(-32768, 32767)
+
+                                            putSample(drumsScratch, bp, dL, dR)
+                                            putSample(bassScratch, bp, bL, bR)
+                                            putSample(otherScratch, bp, oL, oR)
+                                            putSample(voxScratch, bp, vL, vR)
+                                            bp += 4
+                                        }
+                                        drumsOut.write(drumsScratch, 0, bp)
+                                        bassOut.write(bassScratch, 0, bp)
+                                        otherOut.write(otherScratch, 0, bp)
+                                        voxOut.write(voxScratch, 0, bp)
+                                        emittedHere += actualFrames
+                                        emittedFrames += actualFrames
+                                    }
+                                }
+
+                                for (patch in 0 until numPatches) {
+                                    currentCoroutineContext().ensureActive()
+                                    val patchStartStft = patch * patchFrames
+                                    val validStftFrames = min(patchFrames, totalStftFrames - patchStartStft)
+
+                                    val firstSampleNeeded = (patchStartStft * hopSize - halfFft).coerceAtLeast(0)
+                                    val lastSampleNeeded = min(
+                                        totalSamples,
+                                        (patchStartStft + validStftFrames - 1) * hopSize + halfFft
+                                    )
+                                    val sliceFrames = (lastSampleNeeded - firstSampleNeeded).coerceIn(0, patchAudioCapacity)
+                                    if (sliceFrames > 0) {
+                                        PcmFileIo.readRangeAsFloat(audio.pcmFile, firstSampleNeeded, sliceFrames, patchAudioBuf)
+                                    }
+
+                                    // 1. Parallel Forward Packed Stereo STFT
+                                    coroutineScope {
+                                        val framesPerWorker = (validStftFrames + workerCount - 1) / workerCount
+                                        (0 until workerCount).map { worker ->
+                                            async(Dispatchers.Default) {
+                                                val tStart = worker * framesPerWorker
+                                                val tEnd = min(validStftFrames, tStart + framesPerWorker)
+                                                if (tStart >= tEnd) return@async
+                                                val zReal = FloatArray(fftSize)
+                                                val zImag = FloatArray(fftSize)
+
+                                                for (t in tStart until tEnd) {
+                                                    val frameIdx = patchStartStft + t
+                                                    val sampleStart = frameIdx * hopSize - halfFft
+                                                    val sliceEnd = firstSampleNeeded + sliceFrames
+                                                    for (i in 0 until fftSize) {
+                                                        val s = sampleStart + i
+                                                        if (s in firstSampleNeeded until sliceEnd) {
+                                                            val w = window[i]
+                                                            val localIdx = (s - firstSampleNeeded) * 2
+                                                            zReal[i] = patchAudioBuf[localIdx] * w
+                                                            zImag[i] = patchAudioBuf[localIdx + 1] * w
+                                                        } else {
+                                                            zReal[i] = 0f
+                                                            zImag[i] = 0f
+                                                        }
+                                                    }
+                                                    val rowBase = t * spectrumSize
+                                                    fftPlan.stereoRealForward(
+                                                        zReal, zImag,
+                                                        patchLReal, patchLImag,
+                                                        patchRReal, patchRImag,
+                                                        rowBase
+                                                    )
+                                                    var magPos = t * freqBins * 2
+                                                    for (k in 0 until activeBins) {
+                                                        val cell = rowBase + k
+                                                        val lr = patchLReal[cell]; val li = patchLImag[cell]
+                                                        val rr = patchRReal[cell]; val ri = patchRImag[cell]
+                                                        inputMagArray[magPos++] = sqrt(lr * lr + li * li)
+                                                        inputMagArray[magPos++] = sqrt(rr * rr + ri * ri)
+                                                    }
+                                                    for (k in activeBins until freqBins) {
+                                                        inputMagArray[magPos++] = 0f
+                                                        inputMagArray[magPos++] = 0f
+                                                    }
+                                                }
+                                            }
+                                        }.awaitAll()
+                                    }
+
+                                    if (validStftFrames < patchFrames) {
+                                        inputMagArray.fill(0f, validStftFrames * freqBins * 2, tensorFloats)
+                                    }
+
+                                    // 2. Bulk copy + 4-stem XNNPACK FP32 inference
+                                    inputFloats.rewind()
+                                    inputFloats.put(inputMagArray)
+                                    inputByteBuf.rewind()
+
+                                    val outputMap = mutableMapOf<Int, Any>()
+                                    for (i in 0 until outputCount) {
+                                        outputByteBufs[i].rewind()
+                                        outputMap[i] = outputByteBufs[i]
+                                    }
+                                    interpreter.runForMultipleInputsOutputs(arrayOf<Any>(inputByteBuf), outputMap)
+
+                                    outputFloatBufs[voxOutIdx].rewind(); outputFloatBufs[voxOutIdx].get(voxMagArray)
+                                    outputFloatBufs[drumsOutIdx].rewind(); outputFloatBufs[drumsOutIdx].get(drumsMagArray)
+                                    outputFloatBufs[bassOutIdx].rewind(); outputFloatBufs[bassOutIdx].get(bassMagArray)
+                                    outputFloatBufs[otherOutIdx].rewind(); outputFloatBufs[otherOutIdx].get(otherMagArray)
+
+                                    // 3. Parallel 4-stem Wiener mask + 3-stem packed stereo iSTFT
+                                    val eps = 1e-10f
+                                    val epsQuarter = eps * 0.25f
+                                    var batchStart = 0
+                                    while (batchStart < validStftFrames) {
+                                        currentCoroutineContext().ensureActive()
+                                        val batchCount = min(ifftBatchSize, validStftFrames - batchStart)
+
+                                        coroutineScope {
+                                            val perWorker = (batchCount + workerCount - 1) / workerCount
+                                            (0 until workerCount).map { worker ->
+                                                async(Dispatchers.Default) {
+                                                    val bStart = worker * perWorker
+                                                    val bEnd = min(batchCount, bStart + perWorker)
+                                                    if (bStart >= bEnd) return@async
+
+                                                    // Per-worker masked half-spectrum scratch (32 KB)
+                                                    val dLR = FloatArray(spectrumSize); val dLI = FloatArray(spectrumSize)
+                                                    val dRR = FloatArray(spectrumSize); val dRI = FloatArray(spectrumSize)
+                                                    val bLR = FloatArray(spectrumSize); val bLI = FloatArray(spectrumSize)
+                                                    val bRR = FloatArray(spectrumSize); val bRI = FloatArray(spectrumSize)
+                                                    val oLR = FloatArray(spectrumSize); val oLI = FloatArray(spectrumSize)
+                                                    val oRR = FloatArray(spectrumSize); val oRI = FloatArray(spectrumSize)
+
+                                                    for (b in bStart until bEnd) {
+                                                        val t = batchStart + b
+                                                        val rowBase = t * spectrumSize
+                                                        val outRowBase = t * freqBins * 2
+
+                                                        for (k in 0 until activeBins) {
+                                                            val p = outRowBase + k * 2
+                                                            val vL = voxMagArray[p].coerceAtLeast(0f)
+                                                            val vR = voxMagArray[p + 1].coerceAtLeast(0f)
+                                                            val dL = drumsMagArray[p].coerceAtLeast(0f)
+                                                            val dR = drumsMagArray[p + 1].coerceAtLeast(0f)
+                                                            val bL = bassMagArray[p].coerceAtLeast(0f)
+                                                            val bR = bassMagArray[p + 1].coerceAtLeast(0f)
+                                                            val oL = otherMagArray[p].coerceAtLeast(0f)
+                                                            val oR = otherMagArray[p + 1].coerceAtLeast(0f)
+
+                                                            val denomL = vL * vL + dL * dL + bL * bL + oL * oL + eps
+                                                            val denomR = vR * vR + dR * dR + bR * bR + oR * oR + eps
+
+                                                            val mDL = (dL * dL + epsQuarter) / denomL
+                                                            val mDR = (dR * dR + epsQuarter) / denomR
+                                                            val mBL = (bL * bL + epsQuarter) / denomL
+                                                            val mBR = (bR * bR + epsQuarter) / denomR
+                                                            val mOL = (oL * oL + epsQuarter) / denomL
+                                                            val mOR = (oR * oR + epsQuarter) / denomR
+
+                                                            val cell = rowBase + k
+                                                            val lr = patchLReal[cell]; val li = patchLImag[cell]
+                                                            val rr = patchRReal[cell]; val ri = patchRImag[cell]
+
+                                                            dLR[k] = lr * mDL; dLI[k] = li * mDL; dRR[k] = rr * mDR; dRI[k] = ri * mDR
+                                                            bLR[k] = lr * mBL; bLI[k] = li * mBL; bRR[k] = rr * mBR; bRI[k] = ri * mBR
+                                                            oLR[k] = lr * mOL; oLI[k] = li * mOL; oRR[k] = rr * mOR; oRI[k] = ri * mOR
+                                                        }
+
+                                                        // High frequencies (> 11 kHz): split cymbal/air cleanly between drums & other
+                                                        for (k in activeBins until spectrumSize) {
+                                                            val cell = rowBase + k
+                                                            val lr = patchLReal[cell]; val li = patchLImag[cell]
+                                                            val rr = patchRReal[cell]; val ri = patchRImag[cell]
+                                                            dLR[k] = lr * 0.5f; dLI[k] = li * 0.5f; dRR[k] = rr * 0.5f; dRI[k] = ri * 0.5f
+                                                            bLR[k] = 0f; bLI[k] = 0f; bRR[k] = 0f; bRI[k] = 0f
+                                                            oLR[k] = lr * 0.5f; oLI[k] = li * 0.5f; oRR[k] = rr * 0.5f; oRI[k] = ri * 0.5f
+                                                        }
+
+                                                        fftPlan.stereoRealInverse(dLR, dLI, dRR, dRI, 0, batchDrumsL[b], batchDrumsR[b])
+                                                        fftPlan.stereoRealInverse(bLR, bLI, bRR, bRI, 0, batchBassL[b], batchBassR[b])
+                                                        fftPlan.stereoRealInverse(oLR, oLI, oRR, oRI, 0, batchOtherL[b], batchOtherR[b])
+                                                    }
+                                                }
+                                            }.awaitAll()
+                                        }
+
+                                        for (b in 0 until batchCount) {
+                                            val t = batchStart + b
+                                            val frameIdx = patchStartStft + t
+                                            val sampleStart = frameIdx * hopSize - halfFft
+                                            val fDL = batchDrumsL[b]; val fDR = batchDrumsR[b]
+                                            val fBL = batchBassL[b]; val fBR = batchBassR[b]
+                                            val fOL = batchOtherL[b]; val fOR = batchOtherR[b]
+
+                                            for (i in 0 until fftSize) {
+                                                val w = window[i]
+                                                val idx = i * 2
+                                                ringDrums[idx] += fDL[i] * w
+                                                ringDrums[idx + 1] += fDR[i] * w
+                                                ringBass[idx] += fBL[i] * w
+                                                ringBass[idx + 1] += fBR[i] * w
+                                                ringOther[idx] += fOL[i] * w
+                                                ringOther[idx + 1] += fOR[i] * w
+                                                ringNorm[i] += w * w
+                                            }
+
+                                            emitRingRange(sampleStart, hopSize)
+                                            val remaining = fftSize - hopSize
+                                            System.arraycopy(ringDrums, hopSize * 2, ringDrums, 0, remaining * 2)
+                                            System.arraycopy(ringBass, hopSize * 2, ringBass, 0, remaining * 2)
+                                            System.arraycopy(ringOther, hopSize * 2, ringOther, 0, remaining * 2)
+                                            System.arraycopy(ringNorm, hopSize, ringNorm, 0, remaining)
+                                            ringDrums.fill(0f, remaining * 2, fftSize * 2)
+                                            ringBass.fill(0f, remaining * 2, fftSize * 2)
+                                            ringOther.fill(0f, remaining * 2, fftSize * 2)
+                                            ringNorm.fill(0f, remaining, fftSize)
+                                        }
+
+                                        batchStart += batchCount
+                                    }
+
+                                    onProgress(((patch + 1).toFloat() / numPatches).coerceIn(0f, 0.98f))
+                                }
+
+                                val finalOrigin = totalStftFrames * hopSize - halfFft
+                                emitRingRange(finalOrigin, fftSize - hopSize)
+                                drumsOut.flush()
+                                bassOut.flush()
+                                otherOut.flush()
+                                voxOut.flush()
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            drumsFile.delete()
+            bassFile.delete()
+            otherFile.delete()
+            voxFile.delete()
+            throw e
+        }
+
+        onProgress(1f)
+        val stemFiles = linkedMapOf(
+            StemType.DRUMS to drumsFile,
+            StemType.BASS to bassFile,
+            StemType.OTHER to otherFile,
+            StemType.VOCALS to voxFile
+        )
+        return SeparatedStems(
+            title = audio.title,
+            sampleRate = audio.sampleRate,
+            frameCount = emittedFrames,
+            durationMs = audio.durationMs,
+            stemFiles = stemFiles,
+            waveformPeaks = PcmFileIo.computeWaveformPeaks(audio.pcmFile),
+            engineName = "$engineLabel (4-Stem)",
+            isNeuralModel = true,
+            processingTimeMs = System.currentTimeMillis() - startMs
+        )
+    }
+
+    /**
      * Streaming waveform TFLite inference (`[1, N, 2]`, `[N, 2]`, `[1, 2, N]`) using direct buffers.
      */
     private suspend fun separateWaveform(
@@ -692,6 +1107,35 @@ class TFLiteStemSeparatorEngine(
         val finalVocal = vocalIdx ?: slot0Idx ?: if (accompIdx == 0) 1 else 0
         val finalAccomp = accompIdx ?: slot1Idx ?: if (finalVocal == 1) 0 else 1
         return finalVocal to finalAccomp
+    }
+
+    /**
+     * Resolves 4-stem output tensor indices (`vocals`, `drums`, `bass`, `other`).
+     * Supports both explicit tensor names and SavedModel slot suffixes (`:0`..`:3`) matching
+     * Spleeter 4-stems export order `[:0=vocals, :1=drums, :2=bass, :3=other]`.
+     */
+    private fun resolveFourStemOutputIndices(interpreter: Interpreter, outputCount: Int): Map<StemType, Int> {
+        val byName = mutableMapOf<StemType, Int>()
+        val bySlot = mutableMapOf<Int, Int>()
+        for (i in 0 until outputCount) {
+            val name = interpreter.getOutputTensor(i).name().lowercase()
+            when {
+                name.contains("vocal") || name.contains("voice") -> byName[StemType.VOCALS] = i
+                name.contains("drum") -> byName[StemType.DRUMS] = i
+                name.contains("bass") -> byName[StemType.BASS] = i
+                name.contains("other") || name.contains("accomp") -> byName[StemType.OTHER] = i
+            }
+            val colonIdx = name.lastIndexOf(':')
+            if (colonIdx >= 0) {
+                name.substring(colonIdx + 1).toIntOrNull()?.let { slot -> bySlot[slot] = i }
+            }
+        }
+        return mapOf(
+            StemType.VOCALS to (byName[StemType.VOCALS] ?: bySlot[0] ?: 0),
+            StemType.DRUMS to (byName[StemType.DRUMS] ?: bySlot[1] ?: 1),
+            StemType.BASS to (byName[StemType.BASS] ?: bySlot[2] ?: 2),
+            StemType.OTHER to (byName[StemType.OTHER] ?: bySlot[3] ?: 3)
+        )
     }
 
     private fun buildCrossfadeWindow(chunkFrames: Int, overlapFrames: Int): FloatArray {

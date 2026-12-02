@@ -1,11 +1,21 @@
 package com.stemsolo.app
 
+import com.stemsolo.app.audio.LibraryFilter
 import com.stemsolo.app.audio.PcmFileIo
 import com.stemsolo.app.audio.SeparatedStems
 import com.stemsolo.app.audio.StemAudioCodec
+import com.stemsolo.app.audio.StemType
 import com.stemsolo.app.audio.TrackLibraryRepository
+import com.stemsolo.app.audio.VocalFxPreset
+import com.stemsolo.app.audio.VocalFxSettings
+import com.stemsolo.app.audio.VocalTakeTrack
+import com.stemsolo.app.audio.WavFileWriter
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -150,6 +160,185 @@ class TrackLibraryRepositoryTest {
             val decoded = PcmFileIo.readFileToFloatArray(playable.instrumentalFile)
             assertEquals(0.25f, decoded[0], 1e-3f)
             assertEquals(-0.25f, decoded[1], 1e-3f)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fourStemTrackPersistsReloadsAndExportsMixedWav() {
+        val root = File(System.getProperty("java.io.tmpdir"), "stemsolo_4stem_test_${System.currentTimeMillis()}").apply {
+            mkdirs()
+        }
+        val cacheDir = File(root, "cache").apply { mkdirs() }
+        val libDir = File(root, "library")
+        try {
+            val repo = TrackLibraryRepository(libDir)
+            val drums = floatArrayOf(0.2f, 0.2f, 0.2f, 0.2f)
+            val bass = floatArrayOf(0.3f, 0.3f, 0.3f, 0.3f)
+            val other = floatArrayOf(0.1f, 0.1f, 0.1f, 0.1f)
+            val vocals = floatArrayOf(0.4f, 0.4f, 0.4f, 0.4f)
+
+            val fDrums = File(cacheDir, "d.pcm").also { PcmFileIo.writeFloatArrayToFile(it, drums) }
+            val fBass = File(cacheDir, "b.pcm").also { PcmFileIo.writeFloatArrayToFile(it, bass) }
+            val fOther = File(cacheDir, "o.pcm").also { PcmFileIo.writeFloatArrayToFile(it, other) }
+            val fVox = File(cacheDir, "v.pcm").also { PcmFileIo.writeFloatArrayToFile(it, vocals) }
+
+            val saved = repo.save(
+                SeparatedStems(
+                    title = "Four Stem Song",
+                    sampleRate = 44100,
+                    frameCount = 2,
+                    durationMs = 100L,
+                    stemFiles = linkedMapOf(
+                        StemType.DRUMS to fDrums,
+                        StemType.BASS to fBass,
+                        StemType.OTHER to fOther,
+                        StemType.VOCALS to fVox
+                    ),
+                    waveformPeaks = listOf(0.5f, 0.7f),
+                    engineName = "spleeter_4stems_fp16.tflite • XNNPACK (4-Stem)",
+                    isNeuralModel = true,
+                    processingTimeMs = 5000L
+                )
+            )
+
+            assertTrue(saved.isFourStem)
+            assertEquals(4, saved.stemFiles.size)
+
+            val reloaded = repo.prepareForPlayback(repo.listAll().single(), File(root, "pb"))
+            assertTrue(reloaded.isFourStem)
+
+            // Mix Instruments Only (Drums + Bass + Other = 0.2 + 0.3 + 0.1 = 0.6, Vocals = 0.0)
+            val wavOut = ByteArrayOutputStream()
+            WavFileWriter.writeMixedPcm16Files(
+                outputStream = wavOut,
+                stemsWithGains = listOf(
+                    reloaded.stemFiles[StemType.DRUMS]!! to 1f,
+                    reloaded.stemFiles[StemType.BASS]!! to 1f,
+                    reloaded.stemFiles[StemType.OTHER]!! to 1f,
+                    reloaded.stemFiles[StemType.VOCALS]!! to 0f
+                ),
+                frameCount = 2,
+                sampleRate = 44100
+            )
+            val wav = WavFileWriter.read16Bit(ByteArrayInputStream(wavOut.toByteArray()))
+            assertEquals(4, wav.pcm.size)
+            assertEquals(0.6f, wav.pcm[0], 1e-2f)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun vocalTakePersistsUpdatesSettingsReloadsAndDeletesCleanly() {
+        val root = File(System.getProperty("java.io.tmpdir"), "stemsolo_vtake_test_${System.currentTimeMillis()}").apply {
+            mkdirs()
+        }
+        val cacheDir = File(root, "cache").apply { mkdirs() }
+        val recCacheDir = File(root, "rec_cache").apply { mkdirs() }
+        val libDir = File(root, "library")
+
+        val fakeCodec = object : StemAudioCodec {
+            override val fileExtension: String = "gzpcm"
+            override fun encodePcm16(pcm16File: File, sampleRate: Int, outputFile: File, onProgress: (Float) -> Unit) {
+                GZIPOutputStream(outputFile.outputStream()).use { gz -> pcm16File.inputStream().use { it.copyTo(gz) } }
+                onProgress(1f)
+            }
+            override fun decodeToPcm16(encodedFile: File, outputPcm16File: File) {
+                GZIPInputStream(encodedFile.inputStream()).use { gz -> outputPcm16File.outputStream().use { gz.copyTo(it) } }
+            }
+        }
+
+        try {
+            val repo = TrackLibraryRepository(libDir, stemCodec = fakeCodec)
+            val instFile = File(cacheDir, "inst.pcm").also { PcmFileIo.writeFloatArrayToFile(it, FloatArray(1024 * 2) { 0.2f }) }
+            val voxFile = File(cacheDir, "vox.pcm").also { PcmFileIo.writeFloatArrayToFile(it, FloatArray(1024 * 2) { 0.1f }) }
+            val saved = repo.save(
+                SeparatedStems(
+                    title = "Sing Along Song",
+                    sampleRate = 44100,
+                    frameCount = 1024,
+                    durationMs = 23_000L,
+                    instrumentalFile = instFile,
+                    vocalsFile = voxFile,
+                    waveformPeaks = listOf(0.4f, 0.7f),
+                    engineName = "Test Engine",
+                    isNeuralModel = true,
+                    processingTimeMs = 1000L
+                )
+            )
+            assertFalse(repo.listAll().single().hasVocalTake)
+
+            // Save vocal take with Warm R&B FX
+            val takeFloats = FloatArray(512 * 2) { 0.35f }
+            val takeFile = File(cacheDir, "my_take.pcm").also { PcmFileIo.writeFloatArrayToFile(it, takeFloats) }
+            val take = VocalTakeTrack(pcmFile = takeFile, startFrame = 256, frameCount = 512, sampleRate = 44100)
+            val fx = VocalFxSettings.fromPreset(VocalFxPreset.WARM_RNB).copy(reverbMix = 0.42f, clarity = 0.85f)
+
+            assertTrue(repo.saveVocalTake(saved.id, take, gain = 1.2f, offsetMs = -60, fxSettings = fx))
+            assertTrue(repo.listAll().single().hasVocalTake)
+
+            // Update settings without re-encoding
+            val updatedFx = VocalFxSettings.fromPreset(VocalFxPreset.ARENA_LIVE).copy(mixGlueEnabled = false)
+            assertTrue(repo.updateVocalTakeSettings(saved.id, gain = 0.9f, offsetMs = -40, fxSettings = updatedFx))
+
+            // Reload and verify audio + updated metadata
+            val reloaded = repo.loadVocalTakeForPlayback(saved.id, recCacheDir)
+            assertNotNull(reloaded)
+            assertEquals(256, reloaded!!.take.startFrame)
+            assertEquals(512, reloaded.take.frameCount)
+            assertEquals(0.9f, reloaded.gain, 1e-3f)
+            assertEquals(-40, reloaded.offsetMs)
+            assertEquals(VocalFxPreset.ARENA_LIVE, reloaded.fxSettings.preset)
+            assertFalse(reloaded.fxSettings.mixGlueEnabled)
+            val pcm = PcmFileIo.readFileToFloatArray(reloaded.take.pcmFile)
+            assertEquals(0.35f, pcm[0], 1e-3f)
+
+            // Delete vocal take and confirm COVER flag clears
+            repo.deleteVocalTake(saved.id)
+            assertFalse(repo.listAll().single().hasVocalTake)
+            assertNull(repo.loadVocalTakeForPlayback(saved.id, recCacheDir))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun renameAndLibraryFiltersWorkAsExpected() {
+        val root = File(System.getProperty("java.io.tmpdir"), "stemsolo_rename_test_${System.currentTimeMillis()}").apply {
+            mkdirs()
+        }
+        val cacheDir = File(root, "cache").apply { mkdirs() }
+        val libDir = File(root, "library")
+        try {
+            val repo = TrackLibraryRepository(libDir)
+            val pcm = File(cacheDir, "a.pcm").also { PcmFileIo.writeFloatArrayToFile(it, floatArrayOf(0.1f, 0.1f)) }
+            val saved = repo.save(
+                SeparatedStems(
+                    title = "messy_mp3_download_128k",
+                    sampleRate = 44100,
+                    frameCount = 1,
+                    durationMs = 1000L,
+                    instrumentalFile = pcm,
+                    vocalsFile = pcm,
+                    waveformPeaks = listOf(0.5f),
+                    engineName = "Test",
+                    isNeuralModel = false,
+                    processingTimeMs = 10L
+                )
+            )
+
+            // Blank rename rejected
+            assertNull(repo.rename(saved.id, "   "))
+            // Clean rename persists to disk
+            assertEquals("Midnight Groove", repo.rename(saved.id, "  Midnight Groove  "))
+            val reloaded = repo.listAll().single()
+            assertEquals("Midnight Groove", reloaded.title)
+
+            assertTrue(LibraryFilter.ALL.matches(reloaded))
+            assertFalse(LibraryFilter.FOUR_STEM.matches(reloaded))
+            assertFalse(LibraryFilter.COVERS.matches(reloaded))
         } finally {
             root.deleteRecursively()
         }

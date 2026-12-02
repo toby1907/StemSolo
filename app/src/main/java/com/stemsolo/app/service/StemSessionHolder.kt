@@ -17,6 +17,7 @@ data class BackgroundSessionState(
     val progress: SeparationProgress? = null,
     val activeStems: SeparatedStems? = null,
     val activeMixLabel: String = "Instruments Only",
+    val playbackSpeed: Float = 1.0f,
     val seekRevision: Long = 0L
 )
 
@@ -63,6 +64,12 @@ object StemSessionHolder {
 
     fun notifySeeked() {
         _sessionState.update { it.copy(seekRevision = it.seekRevision + 1L) }
+    }
+
+    fun updatePlaybackSpeed(speed: Float) {
+        _sessionState.update {
+            it.copy(playbackSpeed = speed, seekRevision = it.seekRevision + 1L)
+        }
     }
 
     fun requestCancelSeparation() {

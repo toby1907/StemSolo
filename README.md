@@ -1,19 +1,67 @@
-# StemSolo — On-Device Instrumental Isolation App (Android)
+# StemSolo — On-Device AI Stem Separator, Mixer & Sing-Along Studio (Android)
 
-StemSolo lets you pick any local audio file (**MP3, WAV, M4A, FLAC, OGG**) and listen to **instruments only**, **vocals only**, or a real-time custom blend — 100% offline on-device with zero server costs.
+**StemSolo** is a 100% offline, on-device Android (Kotlin + Jetpack Compose + Material 3) audio stem separator, multi-stem studio mixer, musician practice tool, and sing-along vocal recording studio. Import any local song (**MP3, WAV, M4A, FLAC, OGG**) and isolate **Drums, Bass, Other, Instruments, and Vocals** locally with zero servers, zero subscriptions, and zero FFmpeg bloat.
 
-## Features & Architecture
+---
 
-- **Zero-Bloat Native Decoding ([AudioDecoder.kt](app/src/main/java/com/stemsolo/app/audio/AudioDecoder.kt)):** Streams local audio files through Android's built-in `MediaExtractor` + `MediaCodec` directly into disk-backed 16-bit stereo PCM (< 1 MB heap, no FFmpeg bloat, no dangerous storage permissions via Android SAF).
-- **On-Device Neural Separation ([TFLiteStemSeparatorEngine.kt](app/src/main/java/com/stemsolo/app/ml/TFLiteStemSeparatorEngine.kt)):**
-  - Bundled with a pure `TFLITE_BUILTINS` FP16 Spleeter 2-stems model (`app/src/main/assets/spleeter_2stems_fp16.tflite`) — **no 30 MB+ `SELECT_TF_OPS` Flex delegate required**.
-  - Multi-threaded **XNNPACK FP32 SIMD** (preserves full 32-bit activation fidelity across Spleeter's wide dynamic range without FP16 GPU precision loss).
-  - Parallel multi-core **precomputed Float32 packed stereo FFT** ([Fft.kt](app/src/main/java/com/stemsolo/app/ml/Fft.kt)), bulk off-heap Direct `ByteBuffer` tensor I/O, exact time-domain residual vocal synthesis, and a 64 KB sliding overlap-add ring (~28 MB constant RAM regardless of song length).
-  - Supports importing custom `.tflite` models at runtime via the in-app Engine Settings sheet.
-- **Persistent Saved Library ([TrackLibraryRepository.kt](app/src/main/java/com/stemsolo/app/audio/TrackLibraryRepository.kt)):** Automatically saves separated stems locally so previously processed songs reload instantaneously.
-- **Built-In Spectral DSP Engine ([SpectralVocalCancellerEngine.kt](app/src/main/java/com/stemsolo/app/ml/SpectralVocalCancellerEngine.kt)):** Fast STFT Mid/Side vocal suppressor that preserves sub-bass/kick and stereo instruments.
-- **Real-Time Dual-Stem Mixer & WAV Export ([StemAudioPlayer.kt](app/src/main/java/com/stemsolo/app/audio/StemAudioPlayer.kt), [WavFileWriter.kt](app/src/main/java/com/stemsolo/app/audio/WavFileWriter.kt)):** Sample-accurate live mixing via `AudioTrack`, interactive waveform scrubber, instant presets (**Instruments / Original / Vocals Only**), and 16-bit stereo `.wav` export.
+## Key Features
 
-## Regenerating the `.tflite` Model in Google Colab
+### 1. 4-Stem & 2-Stem On-Device AI Separation
+- **Bundled Pure-TFLite Neural Models (`TFLITE_BUILTINS` — zero Flex delegate bloat):**
+  - `app/src/main/assets/spleeter_4stems_fp16.tflite` — Separates **Drums, Bass, Other, and Vocals** (ELU U-Net).
+  - `app/src/main/assets/spleeter_2stems_fp16.tflite` — Fast **Instruments + Vocals** isolation (LeakyReLU/ReLU U-Net).
+  - **In-App Multi-Model Selector** — Switch between bundled 4-stem, 2-stem, custom imported `.tflite` models, or the built-in zero-download **Spectral DSP** engine.
+- **Zero-OOM Streaming Pipeline (~28 MB Constant Heap):**
+  - Native `MediaExtractor` + `MediaCodec` decoding ([AudioDecoder.kt](app/src/main/java/com/stemsolo/app/audio/AudioDecoder.kt)) straight to disk-backed 16-bit stereo PCM.
+  - Multi-core **XNNPACK FP32 SIMD** inference ([TFLiteStemSeparatorEngine.kt](app/src/main/java/com/stemsolo/app/ml/TFLiteStemSeparatorEngine.kt)) preserving full 32-bit activation fidelity, paired with precomputed Float32 packed stereo FFT ([Fft.kt](app/src/main/java/com/stemsolo/app/ml/Fft.kt)), off-heap Direct `ByteBuffer` I/O, Wiener soft masking, exact time-domain vocal residual, and 64 KB sliding overlap-add rings.
 
-Upload [ml/StemSolo_Spleeter_2Stems_TFLite.ipynb](ml/StemSolo_Spleeter_2Stems_TFLite.ipynb) to Google Colab and run all cells to export `spleeter_2stems_fp16.tflite` from Deezer's official `2stems` weights using standard TensorFlow 2.x (no legacy `pip install spleeter` required).
+### 2. Real-Time Multi-Stem Mixer & Studio Visuals
+- **Lockstep `AudioTrack` Streaming ([StemAudioPlayer.kt](app/src/main/java/com/stemsolo/app/audio/StemAudioPlayer.kt)):** Single-thread serialized audio engine with live volume faders, **Mute / Solo**, instant mode presets (**Instruments / Original / Drums / Bass / Vocals**), and glitch-free 60fps waveform scrubbing.
+- **Live 18-Segment LED VU Meters & Master Halo:** Real-time per-stem RMS level meters and a pulsing Play button halo.
+- **Custom Adaptive & Material You Monochrome App Icon** (`res/drawable/ic_launcher_*.xml`).
+
+### 3. Background Playback & Android 13–16 Media Controls
+- **Foreground Media & Separation Service ([StemSoloService.kt](app/src/main/java/com/stemsolo/app/service/StemSoloService.kt)):** Keeps both long AI separations (`PARTIAL_WAKE_LOCK`) and live stem mixing running seamlessly with screen off or app minimized.
+- **Notification Shade & Lockscreen Controls:** Tap-to-reopen app (`setSessionActivity`), Play/Pause, `-10s` / `+10s` seek controls, live seekbar synced to playback speed, Audio Focus handling, and auto-pause on headphone unplug (`ACTION_AUDIO_BECOMING_NOISY`).
+
+### 4. Musician Practice Tools
+- **Sample-Exact A–B Loop Repeat:** Visual loop highlight on the waveform scrubber with lockstep wrap-around across all active stems.
+- **Pitch-Locked Tempo (`0.5×–1.5×`) & Key Transpose (`-6` to `+6` semitones):** Powered by Android `PlaybackParams` and equal-temperament pitch math ([PracticeMath.kt](app/src/main/java/com/stemsolo/app/audio/PracticeMath.kt)).
+
+### 5. Sing-Along Studio + Real-Time Studio Vocal FX & Mix Glue
+- **Synced Vocal Overdub Recording ([VocalRecorder.kt](app/src/main/java/com/stemsolo/app/audio/VocalRecorder.kt), [RecordingAlignment.kt](app/src/main/java/com/stemsolo/app/audio/RecordingAlignment.kt)):** Punch-in recording over your custom stem mix with live mic LED VU meter, waveform take ribbon, and real-time **Timing Sync (`-250 ms` to `+250 ms`)** latency alignment.
+- **6-Stage Studio Vocal FX Chain ([VocalFxProcessor.kt](app/src/main/java/com/stemsolo/app/audio/VocalFxProcessor.kt)):** Transforms dry phone-mic recordings into mix-ready vocals identically in live playback and exported covers:
+  1. 95 Hz rumble/pop High-Pass Filter
+  2. 4-Band Studio Vocal EQ (warmth, 285 Hz mud cut, 3.5 kHz presence, 9.5 kHz silky air)
+  3. Soft-Knee Noise Gate for clean pauses
+  4. Optical-Style Vocal Compressor + auto makeup gain
+  5. True-Stereo Pre-Delayed Plate/Hall Reverb with 240 Hz return HPF and 2-second tail
+  6. **Sidechain Mix Glue + Analog Soft-Limiter** (gently carves a ~1.7 dB pocket in the beat while singing)
+- **5 Instant Presets:** `Studio Pop`, `Warm R&B`, `Arena Hall`, `Tight Booth`, and `Dry / Off` (live A/B compare) + live **Reverb Space**, **Studio Clarity**, and **Vocal Compression** sliders.
+
+### 6. Compressed `.m4a` Saved Library, Cover Persistence & Export/Share
+- **Saved Library ([TrackLibraryRepository.kt](app/src/main/java/com/stemsolo/app/audio/TrackLibraryRepository.kt), [AacM4aCodec.kt](app/src/main/java/com/stemsolo/app/audio/AacM4aCodec.kt)):** Compresses stems and recorded vocal covers to AAC `.m4a` (~10× smaller than raw PCM), persists Vocal FX & sync settings per song, displays **`4-STEM` / `2-STEM` / `COVER`** badges, and supports **Search, Filter (`All` / `4-Stem` / `Covers`), and Track Rename**.
+- **Export & Share ([AudioExporter.kt](app/src/main/java/com/stemsolo/app/audio/AudioExporter.kt), [WavFileWriter.kt](app/src/main/java/com/stemsolo/app/audio/WavFileWriter.kt)):** Renders custom stem mixes or full vocal covers to **Compact M4A (192 kbps AAC)** or **Lossless 16-bit WAV** via Android Storage Access Framework or native Share Sheet (`FileProvider`).
+
+---
+
+## Regenerating the `.tflite` Models in Google Colab
+
+Both models are exported directly from Deezer's official Spleeter checkpoints using standard TensorFlow 2.x / Keras 3 (no legacy `pip install spleeter` required):
+
+- **4-Stem Model (`spleeter_4stems_fp16.tflite`):** Upload [ml/StemSolo_Spleeter_4Stems_TFLite.ipynb](ml/StemSolo_Spleeter_4Stems_TFLite.ipynb) to Google Colab and run all cells.
+- **2-Stem Model (`spleeter_2stems_fp16.tflite`):** Upload [ml/StemSolo_Spleeter_2Stems_TFLite.ipynb](ml/StemSolo_Spleeter_2Stems_TFLite.ipynb) to Google Colab and run all cells.
+
+Drop the exported `.tflite` files into `app/src/main/assets/` or import them at runtime via the in-app **Engine Settings** sheet.
+
+---
+
+## Building & Testing
+
+```bash
+# Run JVM unit tests (FFT, DSP, WAV/M4A exporter, library, practice math, vocal alignment & FX)
+./gradlew testDebugUnitTest
+
+# Build debug APK
+./gradlew assembleDebug
+```
