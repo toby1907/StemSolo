@@ -339,6 +339,34 @@ object StudioIcons {
         }
     }
 
+    val RecordDot: ImageVector by lazy {
+        icon("RecordDot") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f
+            ) {
+                moveTo(12f, 4f)
+                arcTo(8f, 8f, 0f, true, true, 11.99f, 4f)
+            }
+            path(fill = SolidColor(Color.White)) {
+                moveTo(12f, 8f)
+                arcTo(4f, 4f, 0f, true, true, 11.99f, 8f)
+            }
+        }
+    }
+
+    val StopSquare: ImageVector by lazy {
+        icon("StopSquare") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(6.5f, 6.5f)
+                horizontalLineTo(17.5f)
+                verticalLineTo(17.5f)
+                horizontalLineTo(6.5f)
+                close()
+            }
+        }
+    }
+
     private inline fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector {
         return ImageVector.Builder(
             name = name,

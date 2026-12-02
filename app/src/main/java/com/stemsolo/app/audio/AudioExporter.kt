@@ -9,6 +9,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.RandomAccessFile
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -21,19 +22,22 @@ object AudioExporter {
     private const val EXPORT_M4A_BITRATE = 192_000
 
     /**
-     * Streams and mixes active 16-bit stereo PCM stems into a single 16-bit stereo PCM file.
+     * Streams and mixes active 16-bit stereo PCM stems (plus an optional latency-aligned vocal
+     * overdub take) into a single 16-bit stereo PCM file.
      * Pure JVM-safe so it can be unit tested directly.
      */
     fun mixToPcm16File(
         stemsWithGains: List<Pair<File, Float>>,
         frameCount: Int,
-        outputPcmFile: File
+        outputPcmFile: File,
+        vocalOverdub: VocalOverdubInput? = null
     ): Int {
         val active = stemsWithGains.filter { it.second > 0.001f && it.first.isFile }
-        val safeFrames = if (active.isEmpty()) {
-            0
-        } else {
-            min(
+        val activeOverdub = vocalOverdub?.takeIf { it.gain > 0.001f && it.pcmFile.isFile }
+        val safeFrames = when {
+            active.isEmpty() && activeOverdub == null -> 0
+            active.isEmpty() -> frameCount.coerceAtLeast(0)
+            else -> min(
                 frameCount.coerceAtLeast(0),
                 active.minOf { (it.first.length() / PcmFileIo.BYTES_PER_FRAME).toInt() }
             )
@@ -45,7 +49,7 @@ object AudioExporter {
                 return 0
             }
 
-            if (active.size == 1 && active[0].second in 0.999f..1.001f) {
+            if (activeOverdub == null && active.size == 1 && active[0].second in 0.999f..1.001f) {
                 val totalBytes = safeFrames * PcmFileIo.BYTES_PER_FRAME
                 val buf = ByteArray(64 * 1024)
                 var remaining = totalBytes
@@ -67,8 +71,12 @@ object AudioExporter {
             val streams = active.map { BufferedInputStream(FileInputStream(it.first), 32 * 1024) }
             val inBufs = Array(active.size) { ByteArray(chunkBytes) }
             val gains = FloatArray(active.size) { active[it].second }
+            val overdubRaf = activeOverdub?.let { RandomAccessFile(it.pcmFile, "r") }
+            val overdubFramesTotal = activeOverdub?.let { (it.pcmFile.length() / PcmFileIo.BYTES_PER_FRAME).toInt() } ?: 0
+            val overdubBuf = if (activeOverdub != null) ByteArray(chunkBytes) else null
 
             try {
+                var songFrameCursor = 0
                 var remainingFrames = safeFrames
                 while (remainingFrames > 0) {
                     val thisChunkFrames = min(chunkFrames, remainingFrames)
@@ -76,6 +84,32 @@ object AudioExporter {
 
                     for (s in streams.indices) {
                         readFully(streams[s], inBufs[s], thisChunkBytes)
+                    }
+
+                    var ovStart = -1
+                    var ovEnd = -1
+                    if (activeOverdub != null && overdubRaf != null && overdubBuf != null) {
+                        val overlap = RecordingAlignment.computeChunkOverlap(
+                            chunkStartSongFrame = songFrameCursor,
+                            chunkFrameCount = thisChunkFrames,
+                            recordingStartFrame = activeOverdub.startFrame,
+                            latencyOffsetFrames = activeOverdub.latencyOffsetFrames,
+                            takeTotalFrames = overdubFramesTotal
+                        )
+                        if (overlap != null) {
+                            val (localOffset, fileStartFrame, overlapFrames) = overlap
+                            val seekPos = fileStartFrame.toLong() * PcmFileIo.BYTES_PER_FRAME
+                            val bytesNeeded = overlapFrames * PcmFileIo.BYTES_PER_FRAME
+                            if (seekPos < overdubRaf.length()) {
+                                overdubRaf.seek(seekPos)
+                                val readOv = readRafFully(overdubRaf, overdubBuf, bytesNeeded)
+                                val gotOvFrames = readOv / PcmFileIo.BYTES_PER_FRAME
+                                if (gotOvFrames > 0) {
+                                    ovStart = localOffset
+                                    ovEnd = localOffset + gotOvFrames
+                                }
+                            }
+                        }
                     }
 
                     for (f in 0 until thisChunkFrames) {
@@ -90,6 +124,13 @@ object AudioExporter {
                             sumL += l * g
                             sumR += r * g
                         }
+                        if (activeOverdub != null && overdubBuf != null && f in ovStart until ovEnd) {
+                            val obi = (f - ovStart) * 4
+                            val ol = (overdubBuf[obi + 1].toInt() shl 8) or (overdubBuf[obi].toInt() and 0xFF)
+                            val or = (overdubBuf[obi + 3].toInt() shl 8) or (overdubBuf[obi + 2].toInt() and 0xFF)
+                            sumL += ol * activeOverdub.gain
+                            sumR += or * activeOverdub.gain
+                        }
                         val outL = sumL.roundToInt().coerceIn(-32768, 32767)
                         val outR = sumR.roundToInt().coerceIn(-32768, 32767)
                         outBuf[bi] = (outL and 0xFF).toByte()
@@ -99,10 +140,12 @@ object AudioExporter {
                     }
 
                     out.write(outBuf, 0, thisChunkBytes)
+                    songFrameCursor += thisChunkFrames
                     remainingFrames -= thisChunkFrames
                 }
                 out.flush()
             } finally {
+                try { overdubRaf?.close() } catch (_: Exception) {}
                 streams.forEach { try { it.close() } catch (_: Exception) {} }
             }
         }
@@ -118,12 +161,13 @@ object AudioExporter {
         frameCount: Int,
         sampleRate: Int,
         format: ExportFormat,
-        destinationUri: Uri
+        destinationUri: Uri,
+        vocalOverdub: VocalOverdubInput? = null
     ) {
         when (format) {
             ExportFormat.WAV -> {
                 context.contentResolver.openOutputStream(destinationUri)?.use { out ->
-                    WavFileWriter.writeMixedPcm16Files(out, stemsWithGains, frameCount, sampleRate)
+                    WavFileWriter.writeMixedPcm16Files(out, stemsWithGains, frameCount, sampleRate, vocalOverdub)
                 } ?: throw IllegalStateException("Could not open destination file for writing.")
             }
 
@@ -132,7 +176,7 @@ object AudioExporter {
                 val stamp = System.currentTimeMillis()
                 val tempM4a = File(tempDir, "export_$stamp.m4a")
                 try {
-                    encodeMixToM4a(stemsWithGains, frameCount, sampleRate, tempDir, tempM4a)
+                    encodeMixToM4a(stemsWithGains, frameCount, sampleRate, tempDir, tempM4a, vocalOverdub)
                     context.contentResolver.openOutputStream(destinationUri)?.use { out ->
                         BufferedInputStream(FileInputStream(tempM4a), 64 * 1024).use { input ->
                             input.copyTo(out, bufferSize = 64 * 1024)
@@ -156,7 +200,8 @@ object AudioExporter {
         frameCount: Int,
         sampleRate: Int,
         format: ExportFormat,
-        fileName: String
+        fileName: String,
+        vocalOverdub: VocalOverdubInput? = null
     ): Uri {
         val shareDir = File(context.cacheDir, "shared_exports").apply { if (!exists()) mkdirs() }
         // Clean up older shared exports so cache doesn't grow over time
@@ -166,13 +211,13 @@ object AudioExporter {
         when (format) {
             ExportFormat.WAV -> {
                 FileOutputStream(outFile).use { out ->
-                    WavFileWriter.writeMixedPcm16Files(out, stemsWithGains, frameCount, sampleRate)
+                    WavFileWriter.writeMixedPcm16Files(out, stemsWithGains, frameCount, sampleRate, vocalOverdub)
                 }
             }
 
             ExportFormat.M4A -> {
                 val tempDir = File(context.cacheDir, "export_tmp").apply { if (!exists()) mkdirs() }
-                encodeMixToM4a(stemsWithGains, frameCount, sampleRate, tempDir, outFile)
+                encodeMixToM4a(stemsWithGains, frameCount, sampleRate, tempDir, outFile, vocalOverdub)
             }
         }
 
@@ -188,15 +233,17 @@ object AudioExporter {
         frameCount: Int,
         sampleRate: Int,
         tempDir: File,
-        outM4aFile: File
+        outM4aFile: File,
+        vocalOverdub: VocalOverdubInput? = null
     ) {
         val active = stemsWithGains.filter { it.second > 0.001f && it.first.isFile }
-        if (active.isEmpty()) {
+        val activeOverdub = vocalOverdub?.takeIf { it.gain > 0.001f && it.pcmFile.isFile }
+        if (active.isEmpty() && activeOverdub == null) {
             throw IllegalStateException("All stems are muted — turn up at least one stem before exporting.")
         }
 
         val codec = AacM4aCodec(bitRate = EXPORT_M4A_BITRATE)
-        if (active.size == 1 && active[0].second in 0.999f..1.001f) {
+        if (activeOverdub == null && active.size == 1 && active[0].second in 0.999f..1.001f) {
             // Fast path: encode single stem PCM directly without extra mix copy
             codec.encodePcm16(active[0].first, sampleRate, outM4aFile)
             return
@@ -204,7 +251,7 @@ object AudioExporter {
 
         val tempPcm = File(tempDir, "mix_${System.currentTimeMillis()}.pcm")
         try {
-            val mixedFrames = mixToPcm16File(active, frameCount, tempPcm)
+            val mixedFrames = mixToPcm16File(active, frameCount, tempPcm, activeOverdub)
             if (mixedFrames <= 0) {
                 throw IllegalStateException("No audio frames available to export.")
             }
@@ -212,6 +259,16 @@ object AudioExporter {
         } finally {
             tempPcm.delete()
         }
+    }
+
+    private fun readRafFully(raf: RandomAccessFile, dst: ByteArray, length: Int): Int {
+        var total = 0
+        while (total < length) {
+            val r = raf.read(dst, total, length - total)
+            if (r <= 0) break
+            total += r
+        }
+        return total
     }
 
     private fun readFully(input: InputStream, dst: ByteArray, length: Int) {

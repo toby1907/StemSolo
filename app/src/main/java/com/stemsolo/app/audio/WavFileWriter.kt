@@ -6,6 +6,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.min
@@ -35,16 +36,19 @@ object WavFileWriter {
     }
 
     /**
-     * Streams and mixes multiple disk-backed 16-bit stereo PCM stem files with per-stem gains
-     * directly into a 16-bit stereo WAV [outputStream] using < 256 KB of RAM.
+     * Streams and mixes multiple disk-backed 16-bit stereo PCM stem files (plus an optional
+     * latency-aligned vocal overdub take) directly into a 16-bit stereo WAV [outputStream]
+     * using < 256 KB of RAM.
      */
     fun writeMixedPcm16Files(
         outputStream: OutputStream,
         stemsWithGains: List<Pair<File, Float>>,
         frameCount: Int,
-        sampleRate: Int
+        sampleRate: Int,
+        vocalOverdub: VocalOverdubInput? = null
     ) {
         val active = stemsWithGains.filter { it.second > 0.001f && it.first.isFile }
+        val activeOverdub = vocalOverdub?.takeIf { it.gain > 0.001f && it.pcmFile.isFile }
         val safeFrames = if (active.isEmpty()) {
             frameCount.coerceAtLeast(0)
         } else {
@@ -57,7 +61,7 @@ object WavFileWriter {
         val buffered = BufferedOutputStream(outputStream, 64 * 1024)
         buffered.write(buildHeader(dataSize, sampleRate))
 
-        if (active.size == 1 && active[0].second in 0.999f..1.001f) {
+        if (activeOverdub == null && active.size == 1 && active[0].second in 0.999f..1.001f) {
             // Fast path: single stem at 100% gain
             val file = active[0].first
             val buf = ByteArray(64 * 1024)
@@ -80,8 +84,12 @@ object WavFileWriter {
         val streams = active.map { BufferedInputStream(FileInputStream(it.first), 32 * 1024) }
         val inBufs = Array(active.size) { ByteArray(chunkBytes) }
         val gains = FloatArray(active.size) { active[it].second }
+        val overdubRaf = activeOverdub?.let { RandomAccessFile(it.pcmFile, "r") }
+        val overdubFramesTotal = activeOverdub?.let { (it.pcmFile.length() / PcmFileIo.BYTES_PER_FRAME).toInt() } ?: 0
+        val overdubBuf = if (activeOverdub != null) ByteArray(chunkBytes) else null
 
         try {
+            var songFrameCursor = 0
             var remainingFrames = safeFrames
             while (remainingFrames > 0) {
                 val thisChunkFrames = min(chunkFrames, remainingFrames)
@@ -89,6 +97,32 @@ object WavFileWriter {
 
                 for (s in streams.indices) {
                     readFully(streams[s], inBufs[s], thisChunkBytes)
+                }
+
+                var ovStart = -1
+                var ovEnd = -1
+                if (activeOverdub != null && overdubRaf != null && overdubBuf != null) {
+                    val overlap = RecordingAlignment.computeChunkOverlap(
+                        chunkStartSongFrame = songFrameCursor,
+                        chunkFrameCount = thisChunkFrames,
+                        recordingStartFrame = activeOverdub.startFrame,
+                        latencyOffsetFrames = activeOverdub.latencyOffsetFrames,
+                        takeTotalFrames = overdubFramesTotal
+                    )
+                    if (overlap != null) {
+                        val (localOffset, fileStartFrame, overlapFrames) = overlap
+                        val seekPos = fileStartFrame.toLong() * PcmFileIo.BYTES_PER_FRAME
+                        val bytesNeeded = overlapFrames * PcmFileIo.BYTES_PER_FRAME
+                        if (seekPos < overdubRaf.length()) {
+                            overdubRaf.seek(seekPos)
+                            val readOv = readRafFully(overdubRaf, overdubBuf, bytesNeeded)
+                            val gotOvFrames = readOv / PcmFileIo.BYTES_PER_FRAME
+                            if (gotOvFrames > 0) {
+                                ovStart = localOffset
+                                ovEnd = localOffset + gotOvFrames
+                            }
+                        }
+                    }
                 }
 
                 for (f in 0 until thisChunkFrames) {
@@ -103,6 +137,13 @@ object WavFileWriter {
                         sumL += l * g
                         sumR += r * g
                     }
+                    if (activeOverdub != null && overdubBuf != null && f in ovStart until ovEnd) {
+                        val obi = (f - ovStart) * 4
+                        val ol = (overdubBuf[obi + 1].toInt() shl 8) or (overdubBuf[obi].toInt() and 0xFF)
+                        val or = (overdubBuf[obi + 3].toInt() shl 8) or (overdubBuf[obi + 2].toInt() and 0xFF)
+                        sumL += ol * activeOverdub.gain
+                        sumR += or * activeOverdub.gain
+                    }
                     val outL = sumL.roundToInt().coerceIn(-32768, 32767)
                     val outR = sumR.roundToInt().coerceIn(-32768, 32767)
                     outBuf[bi] = (outL and 0xFF).toByte()
@@ -112,12 +153,24 @@ object WavFileWriter {
                 }
 
                 buffered.write(outBuf, 0, thisChunkBytes)
+                songFrameCursor += thisChunkFrames
                 remainingFrames -= thisChunkFrames
             }
             buffered.flush()
         } finally {
+            try { overdubRaf?.close() } catch (_: Exception) {}
             streams.forEach { try { it.close() } catch (_: Exception) {} }
         }
+    }
+
+    private fun readRafFully(raf: RandomAccessFile, dst: ByteArray, length: Int): Int {
+        var total = 0
+        while (total < length) {
+            val r = raf.read(dst, total, length - total)
+            if (r <= 0) break
+            total += r
+        }
+        return total
     }
 
     fun writeStereo16Bit(

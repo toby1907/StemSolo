@@ -26,7 +26,8 @@ data class PlaybackState(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val stemLevels: Map<StemType, Float> = emptyMap(),
-    val masterLevel: Float = 0f
+    val masterLevel: Float = 0f,
+    val vocalTakeLevel: Float = 0f
 )
 
 /**
@@ -84,12 +85,26 @@ class StemAudioPlayer {
     @Volatile
     private var loopEndFrame: Int = NO_LOOP
 
+    @Volatile
+    private var vocalTake: VocalTakeTrack? = null
+
+    @Volatile
+    private var vocalTakeGain: Float = 1.0f
+
+    @Volatile
+    private var vocalTakeOffsetMs: Int = RecordingAlignment.DEFAULT_OFFSET_MS
+
+    @Volatile
+    private var vocalTakeMutedForRecording: Boolean = false
+
     private val _playbackState = MutableStateFlow(PlaybackState())
     val playbackState: StateFlow<PlaybackState> = _playbackState.asStateFlow()
 
     fun load(separatedStems: SeparatedStems) {
         pause()
         stems = separatedStems
+        vocalTake = null
+        vocalTakeMutedForRecording = false
         frameCursor.set(0)
         pendingSeekFrame.set(NO_SEEK)
         clearLoop()
@@ -98,6 +113,24 @@ class StemAudioPlayer {
             positionMs = 0L,
             durationMs = separatedStems.durationMs
         )
+    }
+
+    fun currentFrame(): Int = frameCursor.get()
+
+    fun setVocalTake(take: VocalTakeTrack?) {
+        vocalTake = take
+    }
+
+    fun setVocalTakeGain(gain: Float) {
+        vocalTakeGain = RecordingAlignment.clampVocalGain(gain)
+    }
+
+    fun setVocalTakeOffsetMs(offsetMs: Int) {
+        vocalTakeOffsetMs = RecordingAlignment.clampOffsetMs(offsetMs)
+    }
+
+    fun setVocalTakeMutedForRecording(muted: Boolean) {
+        vocalTakeMutedForRecording = muted
     }
 
     fun setPlaybackSpeed(speed: Float) {
@@ -190,7 +223,8 @@ class StemAudioPlayer {
             isPlaying = false,
             positionMs = posMs,
             stemLevels = emptyMap(),
-            masterLevel = 0f
+            masterLevel = 0f,
+            vocalTakeLevel = 0f
         )
     }
 
@@ -259,12 +293,15 @@ class StemAudioPlayer {
         val chunkFrames = 1024
         val stemCount = orderedTypes.size
         val stemBuffers = Array(stemCount) { ByteArray(chunkFrames * PcmFileIo.BYTES_PER_FRAME) }
+        val takeBuffer = ByteArray(chunkFrames * PcmFileIo.BYTES_PER_FRAME)
         val localGains = FloatArray(stemCount)
         val stemSqSums = DoubleArray(stemCount)
         val outShorts = ShortArray(chunkFrames * 2)
         val totalFrames = track.frameCount
 
         val rafs = arrayOfNulls<RandomAccessFile>(stemCount)
+        var openedTake: VocalTakeTrack? = null
+        var takeRaf: RandomAccessFile? = null
 
         try {
             val initialByteOffset = frameCursor.get().toLong() * PcmFileIo.BYTES_PER_FRAME
@@ -322,7 +359,10 @@ class StemAudioPlayer {
                     frameCursor.set(0)
                     _playbackState.value = _playbackState.value.copy(
                         isPlaying = false,
-                        positionMs = 0L
+                        positionMs = 0L,
+                        stemLevels = emptyMap(),
+                        masterLevel = 0f,
+                        vocalTakeLevel = 0f
                     )
                     break
                 }
@@ -348,12 +388,58 @@ class StemAudioPlayer {
                 val validFrames = minBytesRead / PcmFileIo.BYTES_PER_FRAME
                 if (validFrames <= 0) break
 
+                // Sync optional vocal overdub RandomAccessFile if take changed
+                val desiredTake = vocalTake
+                if (desiredTake !== openedTake) {
+                    try { takeRaf?.close() } catch (_: Exception) {}
+                    takeRaf = null
+                    openedTake = desiredTake
+                    if (desiredTake != null && desiredTake.pcmFile.isFile) {
+                        takeRaf = try {
+                            RandomAccessFile(desiredTake.pcmFile, "r")
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                }
+
+                val currentTakeGain = if (vocalTakeMutedForRecording) 0f else vocalTakeGain
+                var takeOverlapStart = -1
+                var takeOverlapEnd = -1
+                val activeTake = openedTake
+                val activeTakeRaf = takeRaf
+                if (activeTake != null && activeTakeRaf != null && currentTakeGain > 0.0001f) {
+                    val offsetFrames = RecordingAlignment.offsetMsToFrames(vocalTakeOffsetMs, sampleRate)
+                    val overlap = RecordingAlignment.computeChunkOverlap(
+                        chunkStartSongFrame = startFrame,
+                        chunkFrameCount = validFrames,
+                        recordingStartFrame = activeTake.startFrame,
+                        latencyOffsetFrames = offsetFrames,
+                        takeTotalFrames = activeTake.frameCount
+                    )
+                    if (overlap != null) {
+                        val (localOffset, fileStartFrame, overlapFrames) = overlap
+                        val seekPos = fileStartFrame.toLong() * PcmFileIo.BYTES_PER_FRAME
+                        val bytesNeeded = overlapFrames * PcmFileIo.BYTES_PER_FRAME
+                        if (seekPos < activeTakeRaf.length()) {
+                            activeTakeRaf.seek(seekPos)
+                            val readTake = readFullyOrEof(activeTakeRaf, takeBuffer, bytesNeeded)
+                            val gotTakeFrames = readTake / PcmFileIo.BYTES_PER_FRAME
+                            if (gotTakeFrames > 0) {
+                                takeOverlapStart = localOffset
+                                takeOverlapEnd = localOffset + gotTakeFrames
+                            }
+                        }
+                    }
+                }
+
                 val gainSnapshot = stemGains
                 for (s in 0 until stemCount) {
                     localGains[s] = gainSnapshot[orderedTypes[s]] ?: 0f
                     stemSqSums[s] = 0.0
                 }
                 var masterSqSum = 0.0
+                var vocalTakeSqSum = 0.0
                 var meterSamples = 0
 
                 for (f in 0 until validFrames) {
@@ -374,6 +460,19 @@ class StemAudioPlayer {
                         if (sampleMeter) {
                             val mono = (gl + gr) * (0.5f / 32768f)
                             stemSqSums[s] += (mono * mono).toDouble()
+                        }
+                    }
+                    if (f in takeOverlapStart until takeOverlapEnd) {
+                        val tbi = (f - takeOverlapStart) * 4
+                        val tl = ((takeBuffer[tbi + 1].toInt() shl 8) or (takeBuffer[tbi].toInt() and 0xFF)).toFloat()
+                        val tr = ((takeBuffer[tbi + 3].toInt() shl 8) or (takeBuffer[tbi + 2].toInt() and 0xFF)).toFloat()
+                        val vgl = tl * currentTakeGain
+                        val vgr = tr * currentTakeGain
+                        sumL += vgl
+                        sumR += vgr
+                        if (sampleMeter) {
+                            val vMono = (vgl + vgr) * (0.5f / 32768f)
+                            vocalTakeSqSum += (vMono * vMono).toDouble()
                         }
                     }
                     if (sampleMeter) {
@@ -405,16 +504,20 @@ class StemAudioPlayer {
                         }
                         val masterRms = sqrt(masterSqSum / denom).toFloat()
                         val masterLvl = (sqrt(masterRms) * 1.45f).coerceIn(0f, 1f)
+                        val vTakeRms = sqrt(vocalTakeSqSum / denom).toFloat()
+                        val vTakeLvl = (sqrt(vTakeRms) * 1.45f).coerceIn(0f, 1f)
                         _playbackState.value = _playbackState.value.copy(
                             isPlaying = true,
                             positionMs = posMs.coerceAtMost(track.durationMs),
                             stemLevels = levels,
-                            masterLevel = masterLvl
+                            masterLevel = masterLvl,
+                            vocalTakeLevel = vTakeLvl
                         )
                     }
                 }
             }
         } finally {
+            try { takeRaf?.close() } catch (_: Exception) {}
             for (raf in rafs) {
                 try { raf?.close() } catch (_: Exception) {}
             }

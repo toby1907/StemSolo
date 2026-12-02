@@ -86,6 +86,7 @@ import com.stemsolo.app.audio.EnginePreference
 import com.stemsolo.app.audio.ExportFormat
 import com.stemsolo.app.audio.MixPreset
 import com.stemsolo.app.audio.PracticeMath
+import com.stemsolo.app.audio.RecordingAlignment
 import com.stemsolo.app.audio.SavedTrack
 import com.stemsolo.app.audio.SeparatedStems
 import com.stemsolo.app.audio.SeparationProgress
@@ -127,6 +128,16 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
     ) { granted ->
         if (granted) {
             com.stemsolo.app.service.StemSoloService.startOrSync(context)
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.startVocalRecording()
+        } else {
+            viewModel.onMicPermissionDenied()
         }
     }
 
@@ -316,6 +327,27 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                         onSetLoopB = viewModel::setLoopEnd,
                         onToggleLoop = viewModel::toggleLoopEnabled,
                         onClearLoop = viewModel::clearLoop,
+                        onToggleRecording = {
+                            if (state.isRecording) {
+                                viewModel.stopVocalRecording()
+                            } else {
+                                val hasMic = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (hasMic) {
+                                    viewModel.startVocalRecording()
+                                } else {
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            }
+                        },
+                        onVocalTakeGainChange = viewModel::setVocalTakeGain,
+                        onToggleVocalTakeMute = viewModel::toggleVocalTakeMute,
+                        onVocalTakeOffsetChange = viewModel::setVocalTakeOffsetMs,
+                        onResetVocalTakeOffset = viewModel::resetVocalTakeOffset,
+                        onAuditionVocalTake = viewModel::auditionVocalTakeFromStart,
+                        onDiscardVocalTake = viewModel::discardVocalTake,
                         onOpenExportSheet = { showExportSheet = true },
                         onQuickShare = { viewModel.shareCurrentMix(ExportFormat.M4A) }
                     )
@@ -407,6 +439,7 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
         ) {
             ExportMixSheetContent(
                 stems = state.stems!!,
+                includesVocalTake = state.hasActiveVocalTake,
                 selectedFormat = selectedExportFormat,
                 onSelectFormat = { selectedExportFormat = it },
                 onSaveToDevice = {
@@ -645,6 +678,13 @@ private fun StudioMixerContent(
     onSetLoopB: () -> Unit,
     onToggleLoop: () -> Unit,
     onClearLoop: () -> Unit,
+    onToggleRecording: () -> Unit,
+    onVocalTakeGainChange: (Float) -> Unit,
+    onToggleVocalTakeMute: () -> Unit,
+    onVocalTakeOffsetChange: (Int) -> Unit,
+    onResetVocalTakeOffset: () -> Unit,
+    onAuditionVocalTake: () -> Unit,
+    onDiscardVocalTake: () -> Unit,
     onOpenExportSheet: () -> Unit,
     onQuickShare: () -> Unit
 ) {
@@ -699,6 +739,12 @@ private fun StudioMixerContent(
             val loopEndFrac = if (state.durationMs > 0L && state.loopEndMs != null) {
                 (state.loopEndMs.toFloat() / state.durationMs).coerceIn(0f, 1f)
             } else null
+            val vocalTakeStartFrac = if (state.durationMs > 0L && state.vocalTake != null) {
+                (state.vocalTake.startMs.toFloat() / state.durationMs).coerceIn(0f, 1f)
+            } else null
+            val vocalTakeEndFrac = if (state.durationMs > 0L && state.vocalTake != null) {
+                ((state.vocalTake.startMs + state.vocalTake.durationMs).toFloat() / state.durationMs).coerceIn(0f, 1f)
+            } else null
 
             WaveformScrubber(
                 peaks = stems.waveformPeaks,
@@ -706,6 +752,8 @@ private fun StudioMixerContent(
                 loopStartFraction = loopStartFrac,
                 loopEndFraction = loopEndFrac,
                 loopEnabled = state.isLoopEnabled,
+                vocalTakeStartFraction = vocalTakeStartFrac,
+                vocalTakeEndFraction = vocalTakeEndFrac,
                 onSeekFraction = onSeekFraction,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -915,6 +963,18 @@ private fun StudioMixerContent(
         )
     }
 
+    // 3b. Sing-Along / Vocal Recording Studio
+    SingAlongStudioCard(
+        state = state,
+        onToggleRecording = onToggleRecording,
+        onVocalTakeGainChange = onVocalTakeGainChange,
+        onToggleVocalTakeMute = onToggleVocalTakeMute,
+        onVocalTakeOffsetChange = onVocalTakeOffsetChange,
+        onResetVocalTakeOffset = onResetVocalTakeOffset,
+        onAuditionVocalTake = onAuditionVocalTake,
+        onDiscardVocalTake = onDiscardVocalTake
+    )
+
     // 4. Export & Share Actions
     if (state.isExporting) {
         Surface(
@@ -967,7 +1027,7 @@ private fun StudioMixerContent(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "Export Mix",
+                    text = if (state.hasActiveVocalTake) "Export Cover" else "Export Mix",
                     style = MaterialTheme.typography.titleMedium
                 )
             }
@@ -990,7 +1050,7 @@ private fun StudioMixerContent(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "Share M4A",
+                    text = if (state.hasActiveVocalTake) "Share Cover" else "Share M4A",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
@@ -1002,6 +1062,7 @@ private fun StudioMixerContent(
 @Composable
 private fun ExportMixSheetContent(
     stems: SeparatedStems,
+    includesVocalTake: Boolean,
     selectedFormat: ExportFormat,
     onSelectFormat: (ExportFormat) -> Unit,
     onSaveToDevice: () -> Unit,
@@ -1015,12 +1076,16 @@ private fun ExportMixSheetContent(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
-            text = "Export or Share Mix",
+            text = if (includesVocalTake) "Export or Share Vocal Cover" else "Export or Share Mix",
             style = MaterialTheme.typography.titleLarge,
             color = TextPrimary
         )
         Text(
-            text = "Renders your current fader levels, mutes, and solo settings for \"${stems.title}\".",
+            text = if (includesVocalTake) {
+                "Mixes your synced Sing-Along vocal recording with your current stem levels for \"${stems.title}\"."
+            } else {
+                "Renders your current fader levels, mutes, and solo settings for \"${stems.title}\"."
+            },
             style = MaterialTheme.typography.bodyMedium,
             color = TextSecondary
         )
@@ -1077,6 +1142,332 @@ private fun ExportMixSheetContent(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("Share", fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SingAlongStudioCard(
+    state: StemSoloUiState,
+    onToggleRecording: () -> Unit,
+    onVocalTakeGainChange: (Float) -> Unit,
+    onToggleVocalTakeMute: () -> Unit,
+    onVocalTakeOffsetChange: (Int) -> Unit,
+    onResetVocalTakeOffset: () -> Unit,
+    onAuditionVocalTake: () -> Unit,
+    onDiscardVocalTake: () -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val isExpanded = expanded || state.isRecording || state.vocalTake != null
+    val hasTake = state.vocalTake != null
+
+    val animatedMicLevel by animateFloatAsState(
+        targetValue = if (state.isRecording) state.micLevel else 0f,
+        animationSpec = tween(durationMillis = 75),
+        label = "micVu"
+    )
+    val animatedTakeLevel by animateFloatAsState(
+        targetValue = if (state.isPlaying && !state.isVocalTakeMuted) state.vocalTakeLevel else 0f,
+        animationSpec = tween(durationMillis = 85),
+        label = "takeVu"
+    )
+
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = StudioSurface),
+        border = BorderStroke(
+            1.dp,
+            when {
+                state.isRecording -> CoralVocal
+                hasTake -> CoralVocal.copy(alpha = 0.55f)
+                else -> StudioOutline
+            }
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        if (!state.isRecording) expanded = !isExpanded
+                    }
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (state.isRecording || hasTake) CoralVocalDim else StudioSurfaceElevated
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = StudioIcons.Vocals,
+                        contentDescription = null,
+                        tint = if (state.isRecording || hasTake) CoralVocal else CyanInstrument,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Sing-Along Studio",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextPrimary
+                    )
+                    val subtitleText = when {
+                        state.isRecording -> "REC ${formatTime(state.recordedDurationMs)} • Recording over mix..."
+                        state.vocalTake != null -> "Take ready (${formatTime(state.vocalTake.durationMs)}) • Start ${formatTime(state.vocalTake.startMs)}"
+                        else -> "Record synced vocals & export your cover"
+                    }
+                    Text(
+                        text = subtitleText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = when {
+                            state.isRecording -> CoralVocal
+                            hasTake -> EmeraldSuccess
+                            else -> TextSecondary
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (state.isRecording) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = CoralVocal
+                    ) {
+                        Text(
+                            text = "REC",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                } else {
+                    Text(
+                        text = if (isExpanded) "Hide" else "Open",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = CoralVocal
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = isExpanded) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 14.dp)
+                ) {
+                    if (!state.isRecording && !hasTake) {
+                        Text(
+                            text = "Tip: Use wired headphones for the cleanest vocal capture without backing-track bleed.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextSecondary
+                        )
+                    }
+
+                    // Live Mic Input Meter when recording
+                    if (state.isRecording) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "Mic Input Level",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = CoralVocal
+                                )
+                                Text(
+                                    text = formatTime(state.recordedDurationMs),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = CoralVocal
+                                )
+                            }
+                            StemLevelMeter(
+                                level = animatedMicLevel,
+                                accent = EmeraldSuccess,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(7.dp)
+                            )
+                        }
+                    }
+
+                    // Primary Record / Stop CTA
+                    Button(
+                        onClick = onToggleRecording,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (state.isRecording) CoralVocal else CoralVocalDim,
+                            contentColor = if (state.isRecording) Color.White else CoralVocal
+                        ),
+                        border = BorderStroke(1.dp, CoralVocal),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (state.isRecording) StudioIcons.StopSquare else StudioIcons.RecordDot,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = when {
+                                state.isRecording -> "Stop Recording (${formatTime(state.recordedDurationMs)})"
+                                hasTake -> "Re-record Vocal Take"
+                                else -> "Record Vocals from ${formatTime(state.positionMs)}"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    // Recorded Vocal Take Mixer & Latency Sync
+                    if (hasTake && !state.isRecording) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = StudioSurfaceElevated,
+                            border = BorderStroke(1.dp, StudioOutline),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.padding(14.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "My Recorded Vocals",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = TextPrimary
+                                        )
+                                        Text(
+                                            text = "Mixed live with stems & included in Cover export",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = TextSecondary
+                                        )
+                                    }
+                                    val volPct = if (state.isVocalTakeMuted) 0 else (state.vocalTakeGain * 100).toInt()
+                                    Text(
+                                        text = "$volPct%",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = if (volPct > 0) CoralVocal else TextMuted,
+                                        modifier = Modifier.padding(end = 4.dp)
+                                    )
+                                    IconButton(
+                                        onClick = onToggleVocalTakeMute,
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (state.isVocalTakeMuted) StudioIcons.VolumeOff else StudioIcons.VolumeOn,
+                                            contentDescription = "Mute recorded vocals",
+                                            tint = if (state.isVocalTakeMuted) TextMuted else CoralVocal,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+
+                                StemLevelMeter(
+                                    level = animatedTakeLevel,
+                                    accent = CoralVocal,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                )
+
+                                Slider(
+                                    value = if (state.isVocalTakeMuted) 0f else state.vocalTakeGain,
+                                    onValueChange = onVocalTakeGainChange,
+                                    valueRange = 0f..1.5f,
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = CoralVocal,
+                                        activeTrackColor = CoralVocal,
+                                        inactiveTrackColor = StudioSurface
+                                    )
+                                )
+
+                                // Latency Sync Alignment Slider
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = "Timing Sync: ${RecordingAlignment.formatOffsetLabel(state.vocalTakeOffsetMs)}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = TextPrimary,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (state.vocalTakeOffsetMs != RecordingAlignment.DEFAULT_OFFSET_MS) {
+                                            TextButton(onClick = onResetVocalTakeOffset) {
+                                                Text("Reset", color = CyanInstrument)
+                                            }
+                                        }
+                                    }
+                                    Slider(
+                                        value = state.vocalTakeOffsetMs.toFloat(),
+                                        onValueChange = { onVocalTakeOffsetChange((it / 10f).toInt() * 10) },
+                                        valueRange = RecordingAlignment.MIN_OFFSET_MS.toFloat()..RecordingAlignment.MAX_OFFSET_MS.toFloat(),
+                                        colors = SliderDefaults.colors(
+                                            thumbColor = CyanInstrument,
+                                            activeTrackColor = CyanInstrument,
+                                            inactiveTrackColor = StudioSurface
+                                        )
+                                    )
+                                }
+
+                                // Audition & Discard Row
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    OutlinedButton(
+                                        onClick = onAuditionVocalTake,
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, EmeraldSuccess.copy(alpha = 0.6f)),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = StudioIcons.Play,
+                                            contentDescription = null,
+                                            tint = EmeraldSuccess,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Audition Take", color = EmeraldSuccess)
+                                    }
+                                    OutlinedButton(
+                                        onClick = onDiscardVocalTake,
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, StudioOutline)
+                                    ) {
+                                        Icon(
+                                            imageVector = StudioIcons.Trash,
+                                            contentDescription = "Discard vocal take",
+                                            tint = TextSecondary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Discard", color = TextSecondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1353,6 +1744,8 @@ private fun WaveformScrubber(
     loopStartFraction: Float? = null,
     loopEndFraction: Float? = null,
     loopEnabled: Boolean = false,
+    vocalTakeStartFraction: Float? = null,
+    vocalTakeEndFraction: Float? = null,
     onSeekFraction: (Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1436,6 +1829,19 @@ private fun WaveformScrubber(
                 start = Offset(bx, 2.dp.toPx()),
                 end = Offset(bx, size.height - 2.dp.toPx()),
                 strokeWidth = 2.dp.toPx()
+            )
+        }
+
+        // Vocal take region ribbon along bottom edge
+        if (vocalTakeStartFraction != null && vocalTakeEndFraction != null && vocalTakeEndFraction > vocalTakeStartFraction) {
+            val leftX = horizontalPadding + vocalTakeStartFraction * usableWidth
+            val rightX = horizontalPadding + vocalTakeEndFraction * usableWidth
+            val ribbonHeight = 4.dp.toPx()
+            drawRoundRect(
+                color = CoralVocal.copy(alpha = 0.85f),
+                topLeft = Offset(leftX, size.height - ribbonHeight - 2.dp.toPx()),
+                size = Size((rightX - leftX).coerceAtLeast(3.dp.toPx()), ribbonHeight),
+                cornerRadius = CornerRadius(ribbonHeight / 2f, ribbonHeight / 2f)
             )
         }
 

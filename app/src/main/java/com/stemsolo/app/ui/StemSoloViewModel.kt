@@ -12,12 +12,16 @@ import com.stemsolo.app.audio.EnginePreference
 import com.stemsolo.app.audio.ExportFormat
 import com.stemsolo.app.audio.MixPreset
 import com.stemsolo.app.audio.PracticeMath
+import com.stemsolo.app.audio.RecordingAlignment
 import com.stemsolo.app.audio.SavedTrack
 import com.stemsolo.app.audio.SeparatedStems
 import com.stemsolo.app.audio.SeparationProgress
 import com.stemsolo.app.audio.SeparationStage
 import com.stemsolo.app.audio.StemType
 import com.stemsolo.app.audio.TrackLibraryRepository
+import com.stemsolo.app.audio.VocalOverdubInput
+import com.stemsolo.app.audio.VocalRecorder
+import com.stemsolo.app.audio.VocalTakeTrack
 import com.stemsolo.app.ml.ModelRepository
 import com.stemsolo.app.ml.TFLiteModelSource
 import com.stemsolo.app.service.StemSessionHolder
@@ -51,6 +55,14 @@ data class StemSoloUiState(
     val durationMs: Long = 0L,
     val stemLevels: Map<StemType, Float> = emptyMap(),
     val masterLevel: Float = 0f,
+    val vocalTakeLevel: Float = 0f,
+    val isRecording: Boolean = false,
+    val micLevel: Float = 0f,
+    val recordedDurationMs: Long = 0L,
+    val vocalTake: VocalTakeTrack? = null,
+    val vocalTakeGain: Float = 1.0f,
+    val isVocalTakeMuted: Boolean = false,
+    val vocalTakeOffsetMs: Int = RecordingAlignment.DEFAULT_OFFSET_MS,
     val playbackSpeed: Float = 1.0f,
     val pitchSemitones: Int = 0,
     val loopStartMs: Long? = null,
@@ -81,6 +93,9 @@ data class StemSoloUiState(
 
     val totalLibraryBytes: Long
         get() = savedTracks.sumOf { it.sizeBytes }
+
+    val hasActiveVocalTake: Boolean
+        get() = vocalTake != null && !isVocalTakeMuted && vocalTakeGain > 0.01f
 
     fun effectiveGain(stemType: StemType): Float {
         val solo = soloStem
@@ -113,7 +128,11 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         stemCodec = AacM4aCodec(bitRate = 160_000)
     )
     private val playbackCacheDir = File(appContext.cacheDir, "active_playback")
+    private val recordingCacheDir = File(appContext.cacheDir, "active_recording")
+    private val vocalRecorder = VocalRecorder(recordingCacheDir)
     private val player = StemSessionHolder.player
+    @Volatile
+    private var playbackStartedForRecording = false
 
     private var cachedDecodedAudio: DecodedAudio? = null
 
@@ -128,13 +147,35 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
 
         viewModelScope.launch {
             player.playbackState.collect { playback ->
+                if (playback.isPlaying && _uiState.value.isRecording) {
+                    playbackStartedForRecording = true
+                }
+                val shouldAutoStopRecording = !playback.isPlaying &&
+                    _uiState.value.isRecording &&
+                    playbackStartedForRecording
                 _uiState.update { state ->
                     state.copy(
                         isPlaying = playback.isPlaying,
                         positionMs = playback.positionMs,
                         durationMs = if (playback.durationMs > 0) playback.durationMs else state.durationMs,
                         stemLevels = playback.stemLevels,
-                        masterLevel = playback.masterLevel
+                        masterLevel = playback.masterLevel,
+                        vocalTakeLevel = playback.vocalTakeLevel
+                    )
+                }
+                if (shouldAutoStopRecording) {
+                    stopVocalRecording()
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            vocalRecorder.recordingState.collect { rec ->
+                _uiState.update { state ->
+                    state.copy(
+                        isRecording = rec.isRecording,
+                        micLevel = rec.micLevel,
+                        recordedDurationMs = rec.recordedMs
                     )
                 }
             }
@@ -173,6 +214,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
 
     fun onAudioSelected(uri: Uri) {
         activeSeparationJob?.cancel()
+        discardVocalTakeInternal()
         player.pause()
 
         activeSeparationJob = StemSessionHolder.workScope.launch(Dispatchers.Default) {
@@ -263,6 +305,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         }
 
         player.pause()
+        discardVocalTakeInternal()
         viewModelScope.launch(Dispatchers.IO) {
             if (track.isCompressed) {
                 val loadProg = SeparationProgress(
@@ -323,6 +366,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             val isActive = _uiState.value.activeTrackId == track.id
             if (isActive) {
+                discardVocalTakeInternal()
                 player.pause()
                 playbackCacheDir.listFiles()?.forEach { it.delete() }
                 StemSessionHolder.updateActiveStems(null)
@@ -440,10 +484,160 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun togglePlayPause() {
+        if (_uiState.value.isRecording) {
+            stopVocalRecording()
+            return
+        }
         val willPlay = !player.playbackState.value.isPlaying
         player.togglePlayPause()
         if (willPlay && _uiState.value.stems != null) {
             StemSoloService.startOrSync(appContext)
+        }
+    }
+
+    fun startVocalRecording() {
+        val state = _uiState.value
+        val currentStems = state.stems ?: return
+        if (state.isProcessing || state.isRecording) return
+
+        // Keep backing track at 1.0x speed during recording so mic & backing stay sample-rate locked
+        if (state.playbackSpeed != 1.0f) {
+            setPlaybackSpeed(1.0f)
+        }
+
+        // If at end of song, restart from 0:00
+        if (state.durationMs > 1000L && state.positionMs >= state.durationMs - 500L) {
+            player.seekToMs(0L)
+        }
+
+        val startFrame = player.currentFrame()
+        playbackStartedForRecording = false
+        player.setVocalTakeMutedForRecording(true)
+
+        val started = vocalRecorder.start(
+            sampleRate = currentStems.sampleRate,
+            startFrame = startFrame,
+            onError = { err ->
+                player.setVocalTakeMutedForRecording(false)
+                player.pause()
+                _uiState.update { it.copy(errorMessage = err, isRecording = false, micLevel = 0f) }
+            }
+        )
+        if (!started) {
+            player.setVocalTakeMutedForRecording(false)
+            return
+        }
+
+        if (!player.playbackState.value.isPlaying) {
+            player.play()
+            StemSoloService.startOrSync(appContext)
+        }
+        _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    fun stopVocalRecording() {
+        if (!_uiState.value.isRecording && !playbackStartedForRecording) return
+        playbackStartedForRecording = false
+        player.pause()
+        viewModelScope.launch {
+            val take = vocalRecorder.stopAndFinalize()
+            player.setVocalTakeMutedForRecording(false)
+            if (take != null) {
+                val state = _uiState.value
+                player.setVocalTake(take)
+                player.setVocalTakeGain(if (state.isVocalTakeMuted) 0f else state.vocalTakeGain)
+                player.setVocalTakeOffsetMs(state.vocalTakeOffsetMs)
+                player.seekToMs(take.startMs)
+                StemSessionHolder.notifySeeked()
+                _uiState.update {
+                    it.copy(
+                        isRecording = false,
+                        micLevel = 0f,
+                        recordedDurationMs = 0L,
+                        vocalTake = take,
+                        isVocalTakeMuted = false,
+                        statusMessage = "Vocal take recorded (${formatElapsed(take.durationMs)}) — tap Play to audition!"
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isRecording = false,
+                        micLevel = 0f,
+                        recordedDurationMs = 0L
+                    )
+                }
+            }
+        }
+    }
+
+    fun onMicPermissionDenied() {
+        _uiState.update {
+            it.copy(errorMessage = "Microphone permission is required to record vocals in Sing-Along Studio.")
+        }
+    }
+
+    fun setVocalTakeGain(gain: Float) {
+        val clamped = RecordingAlignment.clampVocalGain(gain)
+        player.setVocalTakeGain(clamped)
+        _uiState.update { it.copy(vocalTakeGain = clamped, isVocalTakeMuted = false) }
+    }
+
+    fun toggleVocalTakeMute() {
+        val nextMuted = !_uiState.value.isVocalTakeMuted
+        player.setVocalTakeGain(if (nextMuted) 0f else _uiState.value.vocalTakeGain)
+        _uiState.update { it.copy(isVocalTakeMuted = nextMuted) }
+    }
+
+    fun setVocalTakeOffsetMs(offsetMs: Int) {
+        val clamped = RecordingAlignment.clampOffsetMs(offsetMs)
+        player.setVocalTakeOffsetMs(clamped)
+        _uiState.update { it.copy(vocalTakeOffsetMs = clamped) }
+    }
+
+    fun resetVocalTakeOffset() {
+        setVocalTakeOffsetMs(RecordingAlignment.DEFAULT_OFFSET_MS)
+    }
+
+    fun auditionVocalTakeFromStart() {
+        val take = _uiState.value.vocalTake ?: return
+        if (_uiState.value.isRecording) return
+        player.seekToMs(take.startMs)
+        StemSessionHolder.notifySeeked()
+        if (!player.playbackState.value.isPlaying) {
+            player.play()
+            StemSoloService.startOrSync(appContext)
+        }
+    }
+
+    fun discardVocalTake() {
+        discardVocalTakeInternal()
+        _uiState.update { it.copy(statusMessage = "Vocal take discarded.") }
+    }
+
+    private fun discardVocalTakeInternal() {
+        playbackStartedForRecording = false
+        vocalRecorder.cancelAndDiscard()
+        player.setVocalTakeMutedForRecording(false)
+        player.setVocalTake(null)
+        _uiState.value.vocalTake?.pcmFile?.delete()
+        _uiState.update {
+            it.copy(
+                isRecording = false,
+                micLevel = 0f,
+                recordedDurationMs = 0L,
+                vocalTake = null,
+                vocalTakeLevel = 0f,
+                isVocalTakeMuted = false
+            )
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        if (_uiState.value.isRecording) {
+            vocalRecorder.cancelAndDiscard()
+            player.setVocalTakeMutedForRecording(false)
         }
     }
 
@@ -666,13 +860,15 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
             }
             try {
                 val stemsWithGains = activeStemsWithGains(state, currentStems)
+                val vocalOverdub = activeVocalOverdub(state, currentStems)
                 AudioExporter.exportToUri(
                     context = appContext,
                     stemsWithGains = stemsWithGains,
                     frameCount = currentStems.frameCount,
                     sampleRate = currentStems.sampleRate,
                     format = format,
-                    destinationUri = destinationUri
+                    destinationUri = destinationUri,
+                    vocalOverdub = vocalOverdub
                 )
                 _uiState.update {
                     it.copy(
@@ -707,13 +903,15 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
             }
             try {
                 val stemsWithGains = activeStemsWithGains(state, currentStems)
+                val vocalOverdub = activeVocalOverdub(state, currentStems)
                 val shareUri = AudioExporter.prepareShareUri(
                     context = appContext,
                     stemsWithGains = stemsWithGains,
                     frameCount = currentStems.frameCount,
                     sampleRate = currentStems.sampleRate,
                     format = format,
-                    fileName = fileName
+                    fileName = fileName,
+                    vocalOverdub = vocalOverdub
                 )
                 _uiState.update {
                     it.copy(
@@ -750,16 +948,34 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         val state = _uiState.value
         val title = state.stems?.title ?: "track"
         val clean = title.replace(Regex("[^a-zA-Z0-9._ -]"), "").trim().ifEmpty { "track" }
-        val suffix = when (state.activePreset) {
-            MixPreset.INSTRUMENTS_ONLY -> "instrumental"
-            MixPreset.VOCALS_ONLY -> "vocals"
-            MixPreset.DRUMS_ONLY -> "drums"
-            MixPreset.BASS_ONLY -> "bass"
-            MixPreset.OTHER_ONLY -> "other"
-            MixPreset.ORIGINAL -> "original"
-            null -> state.soloStem?.key ?: "mix"
+        val suffix = if (state.hasActiveVocalTake) {
+            "cover"
+        } else {
+            when (state.activePreset) {
+                MixPreset.INSTRUMENTS_ONLY -> "instrumental"
+                MixPreset.VOCALS_ONLY -> "vocals"
+                MixPreset.DRUMS_ONLY -> "drums"
+                MixPreset.BASS_ONLY -> "bass"
+                MixPreset.OTHER_ONLY -> "other"
+                MixPreset.ORIGINAL -> "original"
+                null -> state.soloStem?.key ?: "mix"
+            }
         }
         return "${clean}_${suffix}.${format.extension}"
+    }
+
+    private fun activeVocalOverdub(
+        state: StemSoloUiState,
+        stems: SeparatedStems
+    ): VocalOverdubInput? {
+        val take = state.vocalTake ?: return null
+        if (state.isVocalTakeMuted || state.vocalTakeGain <= 0.005f || !take.pcmFile.isFile) return null
+        return VocalOverdubInput(
+            pcmFile = take.pcmFile,
+            startFrame = take.startFrame,
+            latencyOffsetFrames = RecordingAlignment.offsetMsToFrames(state.vocalTakeOffsetMs, stems.sampleRate),
+            gain = state.vocalTakeGain
+        )
     }
 
     private fun activeStemsWithGains(
