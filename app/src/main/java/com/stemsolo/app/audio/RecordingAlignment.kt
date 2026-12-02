@@ -29,7 +29,8 @@ data class VocalOverdubInput(
     val pcmFile: File,
     val startFrame: Int,
     val latencyOffsetFrames: Int,
-    val gain: Float
+    val gain: Float,
+    val fxSettings: VocalFxSettings = VocalFxSettings.fromPreset(VocalFxPreset.RAW)
 )
 
 /**

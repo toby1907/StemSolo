@@ -97,6 +97,12 @@ class StemAudioPlayer {
     @Volatile
     private var vocalTakeMutedForRecording: Boolean = false
 
+    @Volatile
+    private var vocalFxSettings: VocalFxSettings = VocalFxSettings()
+
+    @Volatile
+    private var vocalFxDirty: Boolean = false
+
     private val _playbackState = MutableStateFlow(PlaybackState())
     val playbackState: StateFlow<PlaybackState> = _playbackState.asStateFlow()
 
@@ -131,6 +137,11 @@ class StemAudioPlayer {
 
     fun setVocalTakeMutedForRecording(muted: Boolean) {
         vocalTakeMutedForRecording = muted
+    }
+
+    fun setVocalFxSettings(settings: VocalFxSettings) {
+        vocalFxSettings = settings
+        vocalFxDirty = true
     }
 
     fun setPlaybackSpeed(speed: Float) {
@@ -302,6 +313,8 @@ class StemAudioPlayer {
         val rafs = arrayOfNulls<RandomAccessFile>(stemCount)
         var openedTake: VocalTakeTrack? = null
         var takeRaf: RandomAccessFile? = null
+        val vocalFx = VocalFxProcessor(sampleRate).apply { configure(vocalFxSettings) }
+        val reverbTailFrames = (sampleRate * VocalFxProcessor.REVERB_TAIL_SECONDS).toInt()
 
         try {
             val initialByteOffset = frameCursor.get().toLong() * PcmFileIo.BYTES_PER_FRAME
@@ -322,12 +335,18 @@ class StemAudioPlayer {
                     applyPlaybackParamsSafe(audioTrack)
                 }
 
+                if (vocalFxDirty) {
+                    vocalFxDirty = false
+                    vocalFx.configure(vocalFxSettings)
+                }
+
                 val seekFrame = pendingSeekFrame.getAndSet(NO_SEEK)
                 if (seekFrame >= 0) {
                     val byteOffset = seekFrame.toLong() * PcmFileIo.BYTES_PER_FRAME
                     for (s in 0 until stemCount) {
                         rafs[s]?.let { raf -> raf.seek(byteOffset.coerceAtMost(raf.length())) }
                     }
+                    vocalFx.reset()
                     frameCursor.set(seekFrame)
                 }
 
@@ -342,6 +361,7 @@ class StemAudioPlayer {
                     for (s in 0 until stemCount) {
                         rafs[s]?.let { raf -> raf.seek(byteOffset.coerceAtMost(raf.length())) }
                     }
+                    vocalFx.reset()
                     frameCursor.set(lStart)
                     startFrame = lStart
                 }
@@ -352,6 +372,7 @@ class StemAudioPlayer {
                         for (s in 0 until stemCount) {
                             rafs[s]?.let { raf -> raf.seek(byteOffset.coerceAtMost(raf.length())) }
                         }
+                        vocalFx.reset()
                         frameCursor.set(lStart)
                         continue
                     }
@@ -394,6 +415,7 @@ class StemAudioPlayer {
                     try { takeRaf?.close() } catch (_: Exception) {}
                     takeRaf = null
                     openedTake = desiredTake
+                    vocalFx.reset()
                     if (desiredTake != null && desiredTake.pcmFile.isFile) {
                         takeRaf = try {
                             RandomAccessFile(desiredTake.pcmFile, "r")
@@ -404,12 +426,18 @@ class StemAudioPlayer {
                 }
 
                 val currentTakeGain = if (vocalTakeMutedForRecording) 0f else vocalTakeGain
+                val fxSnap = vocalFxSettings
                 var takeOverlapStart = -1
                 var takeOverlapEnd = -1
+                var fxWindowActive = false
                 val activeTake = openedTake
                 val activeTakeRaf = takeRaf
                 if (activeTake != null && activeTakeRaf != null && currentTakeGain > 0.0001f) {
                     val offsetFrames = RecordingAlignment.offsetMsToFrames(vocalTakeOffsetMs, sampleRate)
+                    val takeStartInSong = activeTake.startFrame + offsetFrames
+                    val tailEndInSong = takeStartInSong + activeTake.frameCount + if (fxSnap.isBypassed) 0 else reverbTailFrames
+                    fxWindowActive = (startFrame + validFrames) > takeStartInSong && startFrame < tailEndInSong
+
                     val overlap = RecordingAlignment.computeChunkOverlap(
                         chunkStartSongFrame = startFrame,
                         chunkFrameCount = validFrames,
@@ -441,6 +469,7 @@ class StemAudioPlayer {
                 var masterSqSum = 0.0
                 var vocalTakeSqSum = 0.0
                 var meterSamples = 0
+                val useGlueSoftClip = fxWindowActive && !fxSnap.isBypassed && fxSnap.mixGlueEnabled
 
                 for (f in 0 until validFrames) {
                     val bi = f * 4
@@ -462,18 +491,33 @@ class StemAudioPlayer {
                             stemSqSums[s] += (mono * mono).toDouble()
                         }
                     }
-                    if (f in takeOverlapStart until takeOverlapEnd) {
-                        val tbi = (f - takeOverlapStart) * 4
-                        val tl = ((takeBuffer[tbi + 1].toInt() shl 8) or (takeBuffer[tbi].toInt() and 0xFF)).toFloat()
-                        val tr = ((takeBuffer[tbi + 3].toInt() shl 8) or (takeBuffer[tbi + 2].toInt() and 0xFF)).toFloat()
-                        val vgl = tl * currentTakeGain
-                        val vgr = tr * currentTakeGain
+                    if (fxWindowActive) {
+                        val rawInL: Float
+                        val rawInR: Float
+                        if (f in takeOverlapStart until takeOverlapEnd) {
+                            val tbi = (f - takeOverlapStart) * 4
+                            rawInL = ((takeBuffer[tbi + 1].toInt() shl 8) or (takeBuffer[tbi].toInt() and 0xFF)) / 32768f
+                            rawInR = ((takeBuffer[tbi + 3].toInt() shl 8) or (takeBuffer[tbi + 2].toInt() and 0xFF)) / 32768f
+                        } else {
+                            rawInL = 0f
+                            rawInR = 0f
+                        }
+                        vocalFx.processSample(rawInL, rawInR)
+                        val duck = vocalFx.backingDuckGain
+                        sumL *= duck
+                        sumR *= duck
+                        val vgl = vocalFx.outL * 32768f * currentTakeGain
+                        val vgr = vocalFx.outR * 32768f * currentTakeGain
                         sumL += vgl
                         sumR += vgr
                         if (sampleMeter) {
                             val vMono = (vgl + vgr) * (0.5f / 32768f)
                             vocalTakeSqSum += (vMono * vMono).toDouble()
                         }
+                    }
+                    if (useGlueSoftClip) {
+                        sumL = VocalFxProcessor.softClip(sumL / 32768f) * 32767f
+                        sumR = VocalFxProcessor.softClip(sumR / 32768f) * 32767f
                     }
                     if (sampleMeter) {
                         val mMono = (sumL + sumR) * (0.5f / 32768f)

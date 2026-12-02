@@ -19,6 +19,8 @@ import com.stemsolo.app.audio.SeparationProgress
 import com.stemsolo.app.audio.SeparationStage
 import com.stemsolo.app.audio.StemType
 import com.stemsolo.app.audio.TrackLibraryRepository
+import com.stemsolo.app.audio.VocalFxPreset
+import com.stemsolo.app.audio.VocalFxSettings
 import com.stemsolo.app.audio.VocalOverdubInput
 import com.stemsolo.app.audio.VocalRecorder
 import com.stemsolo.app.audio.VocalTakeTrack
@@ -63,6 +65,7 @@ data class StemSoloUiState(
     val vocalTakeGain: Float = 1.0f,
     val isVocalTakeMuted: Boolean = false,
     val vocalTakeOffsetMs: Int = RecordingAlignment.DEFAULT_OFFSET_MS,
+    val vocalFx: VocalFxSettings = VocalFxSettings(),
     val playbackSpeed: Float = 1.0f,
     val pitchSemitones: Int = 0,
     val loopStartMs: Long? = null,
@@ -547,6 +550,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                 player.setVocalTake(take)
                 player.setVocalTakeGain(if (state.isVocalTakeMuted) 0f else state.vocalTakeGain)
                 player.setVocalTakeOffsetMs(state.vocalTakeOffsetMs)
+                player.setVocalFxSettings(state.vocalFx)
                 player.seekToMs(take.startMs)
                 StemSessionHolder.notifySeeked()
                 _uiState.update {
@@ -597,6 +601,43 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
 
     fun resetVocalTakeOffset() {
         setVocalTakeOffsetMs(RecordingAlignment.DEFAULT_OFFSET_MS)
+    }
+
+    fun selectVocalFxPreset(preset: VocalFxPreset) {
+        val updated = VocalFxSettings.fromPreset(
+            preset = preset,
+            mixGlueEnabled = if (preset == VocalFxPreset.RAW) false else _uiState.value.vocalFx.mixGlueEnabled || _uiState.value.vocalFx.isBypassed
+        )
+        player.setVocalFxSettings(updated)
+        _uiState.update { it.copy(vocalFx = updated) }
+    }
+
+    fun setVocalReverbMix(reverbMix: Float) {
+        val current = _uiState.value.vocalFx
+        val updated = current.copy(reverbMix = reverbMix.coerceIn(0f, 0.65f))
+        player.setVocalFxSettings(updated)
+        _uiState.update { it.copy(vocalFx = updated) }
+    }
+
+    fun setVocalClarity(clarity: Float) {
+        val current = _uiState.value.vocalFx
+        val updated = current.copy(clarity = clarity.coerceIn(0f, 1f))
+        player.setVocalFxSettings(updated)
+        _uiState.update { it.copy(vocalFx = updated) }
+    }
+
+    fun setVocalCompression(compression: Float) {
+        val current = _uiState.value.vocalFx
+        val updated = current.copy(compression = compression.coerceIn(0f, 1f))
+        player.setVocalFxSettings(updated)
+        _uiState.update { it.copy(vocalFx = updated) }
+    }
+
+    fun toggleVocalMixGlue() {
+        val current = _uiState.value.vocalFx
+        val updated = current.copy(mixGlueEnabled = !current.mixGlueEnabled)
+        player.setVocalFxSettings(updated)
+        _uiState.update { it.copy(vocalFx = updated) }
     }
 
     fun auditionVocalTakeFromStart() {
@@ -974,7 +1015,8 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
             pcmFile = take.pcmFile,
             startFrame = take.startFrame,
             latencyOffsetFrames = RecordingAlignment.offsetMsToFrames(state.vocalTakeOffsetMs, stems.sampleRate),
-            gain = state.vocalTakeGain
+            gain = state.vocalTakeGain,
+            fxSettings = state.vocalFx
         )
     }
 

@@ -30,7 +30,8 @@ object AudioExporter {
         stemsWithGains: List<Pair<File, Float>>,
         frameCount: Int,
         outputPcmFile: File,
-        vocalOverdub: VocalOverdubInput? = null
+        vocalOverdub: VocalOverdubInput? = null,
+        sampleRate: Int = 44100
     ): Int {
         val active = stemsWithGains.filter { it.second > 0.001f && it.first.isFile }
         val activeOverdub = vocalOverdub?.takeIf { it.gain > 0.001f && it.pcmFile.isFile }
@@ -74,6 +75,16 @@ object AudioExporter {
             val overdubRaf = activeOverdub?.let { RandomAccessFile(it.pcmFile, "r") }
             val overdubFramesTotal = activeOverdub?.let { (it.pcmFile.length() / PcmFileIo.BYTES_PER_FRAME).toInt() } ?: 0
             val overdubBuf = if (activeOverdub != null) ByteArray(chunkBytes) else null
+            val vocalFx = if (activeOverdub != null && !activeOverdub.fxSettings.isBypassed) {
+                VocalFxProcessor(sampleRate).apply { configure(activeOverdub.fxSettings) }
+            } else {
+                null
+            }
+            val reverbTailFrames = if (vocalFx != null) {
+                (sampleRate * VocalFxProcessor.REVERB_TAIL_SECONDS).toInt()
+            } else {
+                0
+            }
 
             try {
                 var songFrameCursor = 0
@@ -88,7 +99,12 @@ object AudioExporter {
 
                     var ovStart = -1
                     var ovEnd = -1
+                    var fxWindowActive = false
                     if (activeOverdub != null && overdubRaf != null && overdubBuf != null) {
+                        val takeStartInSong = activeOverdub.startFrame + activeOverdub.latencyOffsetFrames
+                        val tailEndInSong = takeStartInSong + overdubFramesTotal + reverbTailFrames
+                        fxWindowActive = (songFrameCursor + thisChunkFrames) > takeStartInSong && songFrameCursor < tailEndInSong
+
                         val overlap = RecordingAlignment.computeChunkOverlap(
                             chunkStartSongFrame = songFrameCursor,
                             chunkFrameCount = thisChunkFrames,
@@ -112,6 +128,8 @@ object AudioExporter {
                         }
                     }
 
+                    val useGlueSoftClip = fxWindowActive && vocalFx != null && activeOverdub?.fxSettings?.mixGlueEnabled == true
+
                     for (f in 0 until thisChunkFrames) {
                         val bi = f * 4
                         var sumL = 0f
@@ -124,12 +142,35 @@ object AudioExporter {
                             sumL += l * g
                             sumR += r * g
                         }
-                        if (activeOverdub != null && overdubBuf != null && f in ovStart until ovEnd) {
-                            val obi = (f - ovStart) * 4
-                            val ol = (overdubBuf[obi + 1].toInt() shl 8) or (overdubBuf[obi].toInt() and 0xFF)
-                            val or = (overdubBuf[obi + 3].toInt() shl 8) or (overdubBuf[obi + 2].toInt() and 0xFF)
-                            sumL += ol * activeOverdub.gain
-                            sumR += or * activeOverdub.gain
+                        if (activeOverdub != null && overdubBuf != null && fxWindowActive) {
+                            if (vocalFx != null) {
+                                val inL: Float
+                                val inR: Float
+                                if (f in ovStart until ovEnd) {
+                                    val obi = (f - ovStart) * 4
+                                    inL = ((overdubBuf[obi + 1].toInt() shl 8) or (overdubBuf[obi].toInt() and 0xFF)) / 32768f
+                                    inR = ((overdubBuf[obi + 3].toInt() shl 8) or (overdubBuf[obi + 2].toInt() and 0xFF)) / 32768f
+                                } else {
+                                    inL = 0f
+                                    inR = 0f
+                                }
+                                vocalFx.processSample(inL, inR)
+                                val duck = vocalFx.backingDuckGain
+                                sumL *= duck
+                                sumR *= duck
+                                sumL += vocalFx.outL * 32768f * activeOverdub.gain
+                                sumR += vocalFx.outR * 32768f * activeOverdub.gain
+                            } else if (f in ovStart until ovEnd) {
+                                val obi = (f - ovStart) * 4
+                                val ol = (overdubBuf[obi + 1].toInt() shl 8) or (overdubBuf[obi].toInt() and 0xFF)
+                                val or = (overdubBuf[obi + 3].toInt() shl 8) or (overdubBuf[obi + 2].toInt() and 0xFF)
+                                sumL += ol * activeOverdub.gain
+                                sumR += or * activeOverdub.gain
+                            }
+                        }
+                        if (useGlueSoftClip) {
+                            sumL = VocalFxProcessor.softClip(sumL / 32768f) * 32767f
+                            sumR = VocalFxProcessor.softClip(sumR / 32768f) * 32767f
                         }
                         val outL = sumL.roundToInt().coerceIn(-32768, 32767)
                         val outR = sumR.roundToInt().coerceIn(-32768, 32767)
@@ -251,7 +292,7 @@ object AudioExporter {
 
         val tempPcm = File(tempDir, "mix_${System.currentTimeMillis()}.pcm")
         try {
-            val mixedFrames = mixToPcm16File(active, frameCount, tempPcm, activeOverdub)
+            val mixedFrames = mixToPcm16File(active, frameCount, tempPcm, activeOverdub, sampleRate)
             if (mixedFrames <= 0) {
                 throw IllegalStateException("No audio frames available to export.")
             }

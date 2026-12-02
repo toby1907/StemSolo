@@ -91,6 +91,7 @@ import com.stemsolo.app.audio.SavedTrack
 import com.stemsolo.app.audio.SeparatedStems
 import com.stemsolo.app.audio.SeparationProgress
 import com.stemsolo.app.audio.StemType
+import com.stemsolo.app.audio.VocalFxPreset
 import kotlinx.coroutines.launch
 import com.stemsolo.app.ui.icons.StudioIcons
 import com.stemsolo.app.ui.theme.AmberDrums
@@ -346,6 +347,11 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                         onToggleVocalTakeMute = viewModel::toggleVocalTakeMute,
                         onVocalTakeOffsetChange = viewModel::setVocalTakeOffsetMs,
                         onResetVocalTakeOffset = viewModel::resetVocalTakeOffset,
+                        onSelectVocalFxPreset = viewModel::selectVocalFxPreset,
+                        onVocalReverbChange = viewModel::setVocalReverbMix,
+                        onVocalClarityChange = viewModel::setVocalClarity,
+                        onVocalCompressionChange = viewModel::setVocalCompression,
+                        onToggleVocalMixGlue = viewModel::toggleVocalMixGlue,
                         onAuditionVocalTake = viewModel::auditionVocalTakeFromStart,
                         onDiscardVocalTake = viewModel::discardVocalTake,
                         onOpenExportSheet = { showExportSheet = true },
@@ -683,6 +689,11 @@ private fun StudioMixerContent(
     onToggleVocalTakeMute: () -> Unit,
     onVocalTakeOffsetChange: (Int) -> Unit,
     onResetVocalTakeOffset: () -> Unit,
+    onSelectVocalFxPreset: (VocalFxPreset) -> Unit,
+    onVocalReverbChange: (Float) -> Unit,
+    onVocalClarityChange: (Float) -> Unit,
+    onVocalCompressionChange: (Float) -> Unit,
+    onToggleVocalMixGlue: () -> Unit,
     onAuditionVocalTake: () -> Unit,
     onDiscardVocalTake: () -> Unit,
     onOpenExportSheet: () -> Unit,
@@ -971,6 +982,11 @@ private fun StudioMixerContent(
         onToggleVocalTakeMute = onToggleVocalTakeMute,
         onVocalTakeOffsetChange = onVocalTakeOffsetChange,
         onResetVocalTakeOffset = onResetVocalTakeOffset,
+        onSelectVocalFxPreset = onSelectVocalFxPreset,
+        onVocalReverbChange = onVocalReverbChange,
+        onVocalClarityChange = onVocalClarityChange,
+        onVocalCompressionChange = onVocalCompressionChange,
+        onToggleVocalMixGlue = onToggleVocalMixGlue,
         onAuditionVocalTake = onAuditionVocalTake,
         onDiscardVocalTake = onDiscardVocalTake
     )
@@ -1155,6 +1171,11 @@ private fun SingAlongStudioCard(
     onToggleVocalTakeMute: () -> Unit,
     onVocalTakeOffsetChange: (Int) -> Unit,
     onResetVocalTakeOffset: () -> Unit,
+    onSelectVocalFxPreset: (VocalFxPreset) -> Unit,
+    onVocalReverbChange: (Float) -> Unit,
+    onVocalClarityChange: (Float) -> Unit,
+    onVocalCompressionChange: (Float) -> Unit,
+    onToggleVocalMixGlue: () -> Unit,
     onAuditionVocalTake: () -> Unit,
     onDiscardVocalTake: () -> Unit
 ) {
@@ -1427,6 +1448,156 @@ private fun SingAlongStudioCard(
                                             inactiveTrackColor = StudioSurface
                                         )
                                     )
+                                }
+
+                                // Studio Vocal FX & Mix Glue Rack
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Studio Vocal FX",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = TextPrimary
+                                            )
+                                            Text(
+                                                text = state.vocalFx.preset.subtitle,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = TextSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        if (!state.vocalFx.isBypassed) {
+                                            Surface(
+                                                onClick = onToggleVocalMixGlue,
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (state.vocalFx.mixGlueEnabled) EmeraldSuccess.copy(alpha = 0.18f) else StudioSurface,
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (state.vocalFx.mixGlueEnabled) EmeraldSuccess else StudioOutline
+                                                )
+                                            ) {
+                                                Text(
+                                                    text = if (state.vocalFx.mixGlueEnabled) "Mix Glue ON" else "Mix Glue OFF",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (state.vocalFx.mixGlueEnabled) EmeraldSuccess else TextSecondary,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState())
+                                    ) {
+                                        VocalFxPreset.entries.forEach { preset ->
+                                            val isSelected = state.vocalFx.preset == preset
+                                            val chipAccent = if (preset == VocalFxPreset.RAW) TextSecondary else VioletBass
+                                            PracticeChip(
+                                                label = preset.label,
+                                                selected = isSelected,
+                                                accent = chipAccent,
+                                                onClick = { onSelectVocalFxPreset(preset) },
+                                                modifier = Modifier.width(96.dp)
+                                            )
+                                        }
+                                    }
+
+                                    if (!state.vocalFx.isBypassed) {
+                                        // Reverb Space Slider
+                                        Column {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Text(
+                                                    text = "Reverb Space",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = TextSecondary
+                                                )
+                                                Text(
+                                                    text = "${((state.vocalFx.reverbMix / 0.65f) * 100).toInt()}%",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = VioletBass
+                                                )
+                                            }
+                                            Slider(
+                                                value = state.vocalFx.reverbMix,
+                                                onValueChange = onVocalReverbChange,
+                                                valueRange = 0f..0.65f,
+                                                colors = SliderDefaults.colors(
+                                                    thumbColor = VioletBass,
+                                                    activeTrackColor = VioletBass,
+                                                    inactiveTrackColor = StudioSurface
+                                                )
+                                            )
+                                        }
+
+                                        // Clarity (EQ Presence + Mud Cleanup) Slider
+                                        Column {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Text(
+                                                    text = "Studio Clarity (EQ)",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = TextSecondary
+                                                )
+                                                Text(
+                                                    text = "${(state.vocalFx.clarity * 100).toInt()}%",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = CyanInstrument
+                                                )
+                                            }
+                                            Slider(
+                                                value = state.vocalFx.clarity,
+                                                onValueChange = onVocalClarityChange,
+                                                valueRange = 0f..1f,
+                                                colors = SliderDefaults.colors(
+                                                    thumbColor = CyanInstrument,
+                                                    activeTrackColor = CyanInstrument,
+                                                    inactiveTrackColor = StudioSurface
+                                                )
+                                            )
+                                        }
+
+                                        // Vocal Compression / Dynamics Glue Slider
+                                        Column {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Text(
+                                                    text = "Vocal Compression",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = TextSecondary
+                                                )
+                                                Text(
+                                                    text = "${(state.vocalFx.compression * 100).toInt()}%",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = EmeraldSuccess
+                                                )
+                                            }
+                                            Slider(
+                                                value = state.vocalFx.compression,
+                                                onValueChange = onVocalCompressionChange,
+                                                valueRange = 0f..1f,
+                                                colors = SliderDefaults.colors(
+                                                    thumbColor = EmeraldSuccess,
+                                                    activeTrackColor = EmeraldSuccess,
+                                                    inactiveTrackColor = StudioSurface
+                                                )
+                                            )
+                                        }
+                                    }
                                 }
 
                                 // Audition & Discard Row
