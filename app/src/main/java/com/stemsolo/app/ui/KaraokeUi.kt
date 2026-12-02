@@ -694,14 +694,27 @@ internal fun KaraokeFullScreenStage(
                     .height(2.5.dp)
             )
 
-            // Intro / Interlude 3-dot Lead-In Countdown
+            // Intro / Interlude 3-dot Lead-In Countdown OR Recording 4-Beat Count-In
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(28.dp)
+                    .height(34.dp)
             ) {
-                if (countdown != null) {
+                if (state.countInBeatRemaining != null) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = CoralVocal
+                    ) {
+                        Text(
+                            text = "COUNT-IN  ${state.countInBeatRemaining}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
+                        )
+                    }
+                } else if (countdown != null) {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         val litDots = when {
                             countdown >= 0.66f -> 3

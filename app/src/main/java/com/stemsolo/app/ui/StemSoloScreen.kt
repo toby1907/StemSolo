@@ -91,6 +91,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.stemsolo.app.audio.EnginePreference
 import com.stemsolo.app.audio.ExportFormat
 import com.stemsolo.app.audio.LibraryFilter
+import com.stemsolo.app.audio.MasterEqPreset
+import com.stemsolo.app.audio.MasterEqSettings
 import com.stemsolo.app.audio.MixPreset
 import com.stemsolo.app.audio.PracticeMath
 import com.stemsolo.app.audio.RecordingAlignment
@@ -214,7 +216,9 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
     }
 
     val handleToggleRecording: () -> Unit = {
-        if (state.isRecording) {
+        if (state.countInBeatRemaining != null) {
+            viewModel.cancelCountIn()
+        } else if (state.isRecording) {
             viewModel.stopVocalRecording()
         } else {
             val hasMic = ContextCompat.checkSelfPermission(
@@ -483,6 +487,8 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                                 onStemVolumeChange = viewModel::setStemVolume,
                                 onToggleStemMute = viewModel::toggleStemMute,
                                 onToggleStemSolo = viewModel::toggleStemSolo,
+                                onSelectMasterEqPreset = viewModel::selectMasterEqPreset,
+                                onMasterEqBandChange = viewModel::setMasterEqBand,
                                 onSpeedChange = viewModel::setPlaybackSpeed,
                                 onAdjustPitch = viewModel::adjustPitchSemitones,
                                 onResetPitch = viewModel::resetPitch,
@@ -490,7 +496,12 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                                 onSetLoopB = viewModel::setLoopEnd,
                                 onToggleLoop = viewModel::toggleLoopEnabled,
                                 onClearLoop = viewModel::clearLoop,
+                                onToggleMetronome = viewModel::toggleMetronomeEnabled,
+                                onAdjustBpm = viewModel::adjustMetronomeBpm,
+                                onTapTempo = viewModel::tapMetronomeTempo,
+                                onMetronomeVolumeChange = viewModel::setMetronomeVolume,
                                 onToggleRecording = handleToggleRecording,
+                                onToggleCountIn = viewModel::toggleCountInEnabled,
                                 onVocalTakeGainChange = viewModel::setVocalTakeGain,
                                 onToggleVocalTakeMute = viewModel::toggleVocalTakeMute,
                                 onVocalTakeOffsetChange = viewModel::setVocalTakeOffsetMs,
@@ -858,6 +869,8 @@ private fun StudioWorkspace(
     onStemVolumeChange: (StemType, Float) -> Unit,
     onToggleStemMute: (StemType) -> Unit,
     onToggleStemSolo: (StemType) -> Unit,
+    onSelectMasterEqPreset: (MasterEqPreset) -> Unit,
+    onMasterEqBandChange: (Float?, Float?, Float?) -> Unit,
     onSpeedChange: (Float) -> Unit,
     onAdjustPitch: (Int) -> Unit,
     onResetPitch: () -> Unit,
@@ -865,7 +878,12 @@ private fun StudioWorkspace(
     onSetLoopB: () -> Unit,
     onToggleLoop: () -> Unit,
     onClearLoop: () -> Unit,
+    onToggleMetronome: () -> Unit,
+    onAdjustBpm: (Int) -> Unit,
+    onTapTempo: () -> Unit,
+    onMetronomeVolumeChange: (Float) -> Unit,
     onToggleRecording: () -> Unit,
+    onToggleCountIn: () -> Unit,
     onVocalTakeGainChange: (Float) -> Unit,
     onToggleVocalTakeMute: () -> Unit,
     onVocalTakeOffsetChange: (Int) -> Unit,
@@ -895,8 +913,8 @@ private fun StudioWorkspace(
     onClearLyrics: () -> Unit,
     onOpenExportSheet: () -> Unit
 ) {
-    val hasActivePractice = state.isLoopEnabled || state.playbackSpeed != 1.0f || state.pitchSemitones != 0
-    val hasActiveSing = state.isRecording || state.vocalTake != null || state.lyrics != null
+    val hasActivePractice = state.isLoopEnabled || state.playbackSpeed != 1.0f || state.pitchSemitones != 0 || state.metronomeEnabled
+    val hasActiveSing = state.isRecording || state.countInBeatRemaining != null || state.vocalTake != null || state.lyrics != null
 
     Column(
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -944,7 +962,9 @@ private fun StudioWorkspace(
                         onSelectPreset = onSelectPreset,
                         onStemVolumeChange = onStemVolumeChange,
                         onToggleStemMute = onToggleStemMute,
-                        onToggleStemSolo = onToggleStemSolo
+                        onToggleStemSolo = onToggleStemSolo,
+                        onSelectMasterEqPreset = onSelectMasterEqPreset,
+                        onMasterEqBandChange = onMasterEqBandChange
                     )
                 }
 
@@ -957,7 +977,11 @@ private fun StudioWorkspace(
                         onSetLoopA = onSetLoopA,
                         onSetLoopB = onSetLoopB,
                         onToggleLoop = onToggleLoop,
-                        onClearLoop = onClearLoop
+                        onClearLoop = onClearLoop,
+                        onToggleMetronome = onToggleMetronome,
+                        onAdjustBpm = onAdjustBpm,
+                        onTapTempo = onTapTempo,
+                        onMetronomeVolumeChange = onMetronomeVolumeChange
                     )
                 }
 
@@ -965,6 +989,7 @@ private fun StudioWorkspace(
                     SingSubTabContent(
                         state = state,
                         onToggleRecording = onToggleRecording,
+                        onToggleCountIn = onToggleCountIn,
                         onVocalTakeGainChange = onVocalTakeGainChange,
                         onToggleVocalTakeMute = onToggleVocalTakeMute,
                         onVocalTakeOffsetChange = onVocalTakeOffsetChange,
@@ -1396,7 +1421,9 @@ private fun MixerSubTabContent(
     onSelectPreset: (MixPreset) -> Unit,
     onStemVolumeChange: (StemType, Float) -> Unit,
     onToggleStemMute: (StemType) -> Unit,
-    onToggleStemSolo: (StemType) -> Unit
+    onToggleStemSolo: (StemType) -> Unit,
+    onSelectMasterEqPreset: (MasterEqPreset) -> Unit,
+    onMasterEqBandChange: (Float?, Float?, Float?) -> Unit
 ) {
     // Quick Listening Mode Pills
     if (stems.isFourStem) {
@@ -1460,6 +1487,136 @@ private fun MixerSubTabContent(
                     HorizontalDivider(
                         color = StudioOutline.copy(alpha = 0.55f),
                         modifier = Modifier.padding(horizontal = 14.dp)
+                    )
+                }
+            }
+        }
+    }
+
+    // Collapsible 3-Band Master EQ & Speaker Presets Card
+    MasterEqCard(
+        eq = state.masterEq,
+        onSelectPreset = onSelectMasterEqPreset,
+        onBandChange = onMasterEqBandChange
+    )
+}
+
+@Composable
+private fun MasterEqCard(
+    eq: MasterEqSettings,
+    onSelectPreset: (MasterEqPreset) -> Unit,
+    onBandChange: (Float?, Float?, Float?) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = StudioSurface),
+        border = BorderStroke(
+            1.dp,
+            if (!eq.isFlat) CyanInstrument.copy(alpha = 0.5f) else StudioOutline
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (!eq.isFlat) CyanInstrumentDim else StudioSurfaceElevated),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = StudioIcons.Sliders,
+                        contentDescription = null,
+                        tint = if (!eq.isFlat) CyanInstrument else TextSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Master EQ",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = if (eq.isFlat) {
+                            "Flat • Applied live & to exported mixes"
+                        } else {
+                            "${eq.summaryLabel} • Bass ${MasterEqSettings.formatDb(eq.bassDb)} • Treble ${MasterEqSettings.formatDb(eq.trebleDb)}"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (!eq.isFlat) CyanInstrument else TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = if (expanded) "Hide" else "Tune",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = CyanInstrument
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp)
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                    ) {
+                        MasterEqPreset.entries.forEach { preset ->
+                            PracticeChip(
+                                label = preset.label,
+                                selected = eq.preset == preset,
+                                accent = CyanInstrument,
+                                onClick = { onSelectPreset(preset) },
+                                modifier = Modifier.width(102.dp)
+                            )
+                        }
+                    }
+
+                    CompactFxSlider(
+                        label = "Bass (120 Hz)",
+                        valueText = MasterEqSettings.formatDb(eq.bassDb),
+                        value = eq.bassDb,
+                        valueRange = MasterEqSettings.MIN_DB..MasterEqSettings.MAX_DB,
+                        accent = VioletBass,
+                        onValueChange = { onBandChange((it * 2f).toInt() / 2f, null, null) }
+                    )
+                    CompactFxSlider(
+                        label = "Mid (1 kHz)",
+                        valueText = MasterEqSettings.formatDb(eq.midDb),
+                        value = eq.midDb,
+                        valueRange = MasterEqSettings.MIN_DB..MasterEqSettings.MAX_DB,
+                        accent = EmeraldSuccess,
+                        onValueChange = { onBandChange(null, (it * 2f).toInt() / 2f, null) }
+                    )
+                    CompactFxSlider(
+                        label = "Treble (7.5 kHz)",
+                        valueText = MasterEqSettings.formatDb(eq.trebleDb),
+                        value = eq.trebleDb,
+                        valueRange = MasterEqSettings.MIN_DB..MasterEqSettings.MAX_DB,
+                        accent = CyanInstrument,
+                        onValueChange = { onBandChange(null, null, (it * 2f).toInt() / 2f) },
+                        trailingAction = if (!eq.isFlat) {
+                            "Reset" to { onSelectPreset(MasterEqPreset.FLAT) }
+                        } else null
                     )
                 }
             }
@@ -1592,7 +1749,11 @@ private fun PracticeSubTabContent(
     onSetLoopA: () -> Unit,
     onSetLoopB: () -> Unit,
     onToggleLoop: () -> Unit,
-    onClearLoop: () -> Unit
+    onClearLoop: () -> Unit,
+    onToggleMetronome: () -> Unit,
+    onAdjustBpm: (Int) -> Unit,
+    onTapTempo: () -> Unit,
+    onMetronomeVolumeChange: (Float) -> Unit
 ) {
     Card(
         shape = RoundedCornerShape(20.dp),
@@ -1754,6 +1915,112 @@ private fun PracticeSubTabContent(
                     )
                 }
             }
+
+            HorizontalDivider(color = StudioOutline.copy(alpha = 0.55f))
+
+            // 4. Practice Metronome & Tap-Tempo BPM
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Metronome & BPM",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "Also sets your 4-beat Sing-Along Count-In tempo",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                    }
+                    Surface(
+                        onClick = onToggleMetronome,
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (state.metronomeEnabled) AmberDrumsDim else StudioSurfaceElevated,
+                        border = BorderStroke(
+                            1.dp,
+                            if (state.metronomeEnabled) AmberDrums else StudioOutline
+                        )
+                    ) {
+                        Text(
+                            text = if (state.metronomeEnabled) "Click ON" else "Click OFF",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (state.metronomeEnabled) AmberDrums else TextSecondary,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    PracticeChip(
+                        label = "−5",
+                        selected = false,
+                        accent = AmberDrums,
+                        onClick = { onAdjustBpm(-5) },
+                        modifier = Modifier.width(44.dp)
+                    )
+                    PracticeChip(
+                        label = "−1",
+                        selected = false,
+                        accent = AmberDrums,
+                        onClick = { onAdjustBpm(-1) },
+                        modifier = Modifier.width(42.dp)
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = StudioSurfaceElevated,
+                        border = BorderStroke(
+                            1.dp,
+                            if (state.metronomeEnabled) AmberDrums.copy(alpha = 0.6f) else StudioOutline
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "${state.metronomeBpm} BPM",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = if (state.metronomeEnabled) AmberDrums else TextPrimary
+                            )
+                        }
+                    }
+                    PracticeChip(
+                        label = "+1",
+                        selected = false,
+                        accent = AmberDrums,
+                        onClick = { onAdjustBpm(1) },
+                        modifier = Modifier.width(42.dp)
+                    )
+                    PracticeChip(
+                        label = "Tap",
+                        selected = false,
+                        accent = CyanInstrument,
+                        onClick = onTapTempo,
+                        modifier = Modifier.width(54.dp)
+                    )
+                }
+
+                if (state.metronomeEnabled) {
+                    CompactFxSlider(
+                        label = "Click Volume",
+                        valueText = "${(state.metronomeVolume * 100).toInt()}%",
+                        value = state.metronomeVolume,
+                        valueRange = 0.1f..1f,
+                        accent = AmberDrums,
+                        onValueChange = onMetronomeVolumeChange
+                    )
+                }
+            }
         }
     }
 }
@@ -1762,6 +2029,7 @@ private fun PracticeSubTabContent(
 private fun SingSubTabContent(
     state: StemSoloUiState,
     onToggleRecording: () -> Unit,
+    onToggleCountIn: () -> Unit,
     onVocalTakeGainChange: (Float) -> Unit,
     onToggleVocalTakeMute: () -> Unit,
     onVocalTakeOffsetChange: (Int) -> Unit,
@@ -1829,12 +2097,15 @@ private fun SingSubTabContent(
         colors = CardDefaults.cardColors(containerColor = StudioSurface),
         border = BorderStroke(
             1.dp,
-            if (state.isRecording) CoralVocal else StudioOutline
+            when {
+                state.isRecording || state.countInBeatRemaining != null -> CoralVocal
+                else -> StudioOutline
+            }
         ),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.padding(16.dp)
         ) {
             if (state.isRecording) {
@@ -1862,20 +2133,50 @@ private fun SingSubTabContent(
                         .fillMaxWidth()
                         .height(7.dp)
                 )
-            } else if (!hasTake) {
-                Text(
-                    text = "Tip: Plug in headphones for clean vocal capture without backing bleed.",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = TextSecondary
-                )
+            } else {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = if (!hasTake) {
+                            "Headphones recommended for clean capture"
+                        } else {
+                            "Vocal Recorder • ${state.metronomeBpm} BPM"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Surface(
+                        onClick = onToggleCountIn,
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (state.countInEnabled) CyanInstrumentDim else StudioSurfaceElevated,
+                        border = BorderStroke(
+                            1.dp,
+                            if (state.countInEnabled) CyanInstrument.copy(alpha = 0.6f) else StudioOutline
+                        )
+                    ) {
+                        Text(
+                            text = if (state.countInEnabled) "Count-In: 4 Beats" else "Count-In: Off",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (state.countInEnabled) CyanInstrument else TextSecondary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
             }
 
             Button(
                 onClick = onToggleRecording,
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (state.isRecording) CoralVocal else CoralVocalDim,
-                    contentColor = if (state.isRecording) Color.White else CoralVocal
+                    containerColor = if (state.isRecording || state.countInBeatRemaining != null) CoralVocal else CoralVocalDim,
+                    contentColor = if (state.isRecording || state.countInBeatRemaining != null) Color.White else CoralVocal
                 ),
                 border = BorderStroke(1.dp, CoralVocal),
                 modifier = Modifier
@@ -1883,13 +2184,14 @@ private fun SingSubTabContent(
                     .height(48.dp)
             ) {
                 Icon(
-                    imageVector = if (state.isRecording) StudioIcons.StopSquare else StudioIcons.RecordDot,
+                    imageVector = if (state.isRecording || state.countInBeatRemaining != null) StudioIcons.StopSquare else StudioIcons.RecordDot,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = when {
+                        state.countInBeatRemaining != null -> "Count-In: ${state.countInBeatRemaining}... (Tap to Cancel)"
                         state.isRecording -> "Stop Recording"
                         state.vocalTakes.size >= com.stemsolo.app.audio.TrackLibraryRepository.MAX_VOCAL_TAKES ->
                             "Record New Take (Replaces Oldest)"

@@ -107,6 +107,21 @@ class StemAudioPlayer {
     private var repeatSingleTrack: Boolean = false
 
     @Volatile
+    private var masterEqSettings: MasterEqSettings = MasterEqSettings()
+
+    @Volatile
+    private var masterEqDirty: Boolean = false
+
+    @Volatile
+    private var metronomeEnabled: Boolean = false
+
+    @Volatile
+    private var metronomeBpm: Int = MetronomeMath.DEFAULT_BPM
+
+    @Volatile
+    private var metronomeVolume: Float = 0.65f
+
+    @Volatile
     var onTrackCompleted: (() -> Unit)? = null
 
     private val _playbackState = MutableStateFlow(PlaybackState())
@@ -152,6 +167,17 @@ class StemAudioPlayer {
 
     fun setRepeatSingleTrack(enabled: Boolean) {
         repeatSingleTrack = enabled
+    }
+
+    fun setMasterEqSettings(settings: MasterEqSettings) {
+        masterEqSettings = settings
+        masterEqDirty = true
+    }
+
+    fun setMetronome(enabled: Boolean, bpm: Int, volume: Float) {
+        metronomeEnabled = enabled
+        metronomeBpm = MetronomeMath.clampBpm(bpm)
+        metronomeVolume = volume.coerceIn(0f, 1f)
     }
 
     fun setPlaybackSpeed(speed: Float) {
@@ -324,6 +350,9 @@ class StemAudioPlayer {
         var openedTake: VocalTakeTrack? = null
         var takeRaf: RandomAccessFile? = null
         val vocalFx = VocalFxProcessor(sampleRate).apply { configure(vocalFxSettings) }
+        val masterEq = MasterEqProcessor(sampleRate).apply { configure(masterEqSettings) }
+        val accentClick = MetronomeMath.generateClickPcm16(sampleRate, accent = true)
+        val normalClick = MetronomeMath.generateClickPcm16(sampleRate, accent = false)
         val reverbTailFrames = (sampleRate * VocalFxProcessor.REVERB_TAIL_SECONDS).toInt()
 
         try {
@@ -350,6 +379,11 @@ class StemAudioPlayer {
                     vocalFx.configure(vocalFxSettings)
                 }
 
+                if (masterEqDirty) {
+                    masterEqDirty = false
+                    masterEq.configure(masterEqSettings)
+                }
+
                 val seekFrame = pendingSeekFrame.getAndSet(NO_SEEK)
                 if (seekFrame >= 0) {
                     val byteOffset = seekFrame.toLong() * PcmFileIo.BYTES_PER_FRAME
@@ -357,6 +391,7 @@ class StemAudioPlayer {
                         rafs[s]?.let { raf -> raf.seek(byteOffset.coerceAtMost(raf.length())) }
                     }
                     vocalFx.reset()
+                    masterEq.reset()
                     frameCursor.set(seekFrame)
                 }
 
@@ -490,6 +525,10 @@ class StemAudioPlayer {
                 var vocalTakeSqSum = 0.0
                 var meterSamples = 0
                 val useGlueSoftClip = fxWindowActive && !fxSnap.isBypassed && fxSnap.mixGlueEnabled
+                val applyEq = !masterEqSettings.isFlat
+                val playMetronome = metronomeEnabled && metronomeVolume > 0.01f
+                val metBpm = metronomeBpm
+                val metGain = metronomeVolume * 32767f
 
                 for (f in 0 until validFrames) {
                     val bi = f * 4
@@ -535,9 +574,25 @@ class StemAudioPlayer {
                             vocalTakeSqSum += (vMono * vMono).toDouble()
                         }
                     }
+                    if (applyEq) {
+                        masterEq.processSample(sumL / 32768f, sumR / 32768f)
+                        sumL = masterEq.outL * 32767f
+                        sumR = masterEq.outR * 32767f
+                    }
                     if (useGlueSoftClip) {
                         sumL = VocalFxProcessor.softClip(sumL / 32768f) * 32767f
                         sumR = VocalFxProcessor.softClip(sumR / 32768f) * 32767f
+                    }
+                    if (playMetronome) {
+                        val click = MetronomeMath.clickSampleAtFrame(
+                            songFrame = startFrame + f,
+                            bpm = metBpm,
+                            sampleRate = sampleRate,
+                            accentClick = accentClick,
+                            normalClick = normalClick
+                        ) * metGain
+                        sumL += click
+                        sumR += click
                     }
                     if (sampleMeter) {
                         val mMono = (sumL + sumR) * (0.5f / 32768f)

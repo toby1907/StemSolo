@@ -11,11 +11,15 @@ import com.stemsolo.app.audio.DecodedAudio
 import com.stemsolo.app.audio.EnginePreference
 import com.stemsolo.app.audio.ExportFormat
 import com.stemsolo.app.audio.LibraryFilter
+import com.stemsolo.app.audio.MasterEqPreset
+import com.stemsolo.app.audio.MasterEqSettings
+import com.stemsolo.app.audio.MetronomeMath
 import com.stemsolo.app.audio.MixPreset
 import com.stemsolo.app.audio.PlaybackQueue
 import com.stemsolo.app.audio.PracticeMath
 import com.stemsolo.app.audio.QueueNavigationResult
 import com.stemsolo.app.audio.RecordingAlignment
+import com.stemsolo.app.audio.RecordingCountInPlayer
 import com.stemsolo.app.audio.RepeatMode
 import com.stemsolo.app.audio.SavedTrack
 import com.stemsolo.app.audio.SeparatedStems
@@ -93,6 +97,12 @@ data class StemSoloUiState(
     val isLoopEnabled: Boolean = false,
     val repeatMode: RepeatMode = RepeatMode.ALL,
     val isShuffleEnabled: Boolean = false,
+    val masterEq: MasterEqSettings = MasterEqSettings(),
+    val metronomeEnabled: Boolean = false,
+    val metronomeBpm: Int = MetronomeMath.DEFAULT_BPM,
+    val metronomeVolume: Float = 0.65f,
+    val countInEnabled: Boolean = true,
+    val countInBeatRemaining: Int? = null,
     val stemVolumes: Map<StemType, Float> = defaultInstrumentalVolumes(),
     val mutedStems: Set<StemType> = emptySet(),
     val soloStem: StemType? = null,
@@ -173,6 +183,8 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
     private var settingsPersistJob: Job? = null
     private var lyricsSearchJob: Job? = null
     private var trackSwitchJob: Job? = null
+    private var countInJob: Job? = null
+    private var tapTempoTimestamps: List<Long> = emptyList()
     private var shuffledTrackOrder: List<String> = emptyList()
 
     private var cachedDecodedAudio: DecodedAudio? = null
@@ -751,6 +763,10 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         val state = _uiState.value
         val currentStems = state.stems ?: return
         if (state.isProcessing || state.isRecording) return
+        if (state.countInBeatRemaining != null) {
+            cancelCountIn()
+            return
+        }
 
         // Keep backing track at 1.0x speed during recording so mic & backing stay sample-rate locked
         if (state.playbackSpeed != 1.0f) {
@@ -762,6 +778,37 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
             player.seekToMs(0L)
         }
 
+        if (state.countInEnabled) {
+            player.pause()
+            countInJob?.cancel()
+            countInJob = viewModelScope.launch(Dispatchers.Default) {
+                try {
+                    val finished = RecordingCountInPlayer.playCountIn(
+                        bpm = _uiState.value.metronomeBpm,
+                        sampleRate = currentStems.sampleRate
+                    ) { beat ->
+                        _uiState.update { it.copy(countInBeatRemaining = beat) }
+                    }
+                    _uiState.update { it.copy(countInBeatRemaining = null) }
+                    if (finished) {
+                        beginActualVocalRecording(currentStems)
+                    }
+                } catch (_: CancellationException) {
+                    _uiState.update { it.copy(countInBeatRemaining = null) }
+                }
+            }
+        } else {
+            beginActualVocalRecording(currentStems)
+        }
+    }
+
+    fun cancelCountIn() {
+        countInJob?.cancel()
+        countInJob = null
+        _uiState.update { it.copy(countInBeatRemaining = null) }
+    }
+
+    private fun beginActualVocalRecording(currentStems: SeparatedStems) {
         val startFrame = player.currentFrame()
         playbackStartedForRecording = false
         player.setRepeatSingleTrack(false)
@@ -786,6 +833,63 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
             StemSoloService.startOrSync(appContext)
         }
         _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    fun toggleCountInEnabled() {
+        _uiState.update { it.copy(countInEnabled = !it.countInEnabled) }
+    }
+
+    fun selectMasterEqPreset(preset: MasterEqPreset) {
+        val updated = MasterEqSettings.fromPreset(preset)
+        player.setMasterEqSettings(updated)
+        _uiState.update { it.copy(masterEq = updated) }
+    }
+
+    fun setMasterEqBand(bassDb: Float? = null, midDb: Float? = null, trebleDb: Float? = null) {
+        val cur = _uiState.value.masterEq
+        val b = MasterEqSettings.clampDb(bassDb ?: cur.bassDb)
+        val m = MasterEqSettings.clampDb(midDb ?: cur.midDb)
+        val t = MasterEqSettings.clampDb(trebleDb ?: cur.trebleDb)
+        val matched = MasterEqPreset.entries.firstOrNull {
+            kotlin.math.abs(it.bassDb - b) < 0.05f &&
+                kotlin.math.abs(it.midDb - m) < 0.05f &&
+                kotlin.math.abs(it.trebleDb - t) < 0.05f
+        }
+        val updated = MasterEqSettings(bassDb = b, midDb = m, trebleDb = t, preset = matched)
+        player.setMasterEqSettings(updated)
+        _uiState.update { it.copy(masterEq = updated) }
+    }
+
+    fun toggleMetronomeEnabled() {
+        val state = _uiState.value
+        val next = !state.metronomeEnabled
+        player.setMetronome(next, state.metronomeBpm, state.metronomeVolume)
+        _uiState.update { it.copy(metronomeEnabled = next) }
+    }
+
+    fun adjustMetronomeBpm(delta: Int) {
+        val state = _uiState.value
+        val nextBpm = MetronomeMath.clampBpm(state.metronomeBpm + delta)
+        player.setMetronome(state.metronomeEnabled, nextBpm, state.metronomeVolume)
+        _uiState.update { it.copy(metronomeBpm = nextBpm) }
+    }
+
+    fun setMetronomeVolume(volume: Float) {
+        val state = _uiState.value
+        val clamped = volume.coerceIn(0f, 1f)
+        player.setMetronome(state.metronomeEnabled, state.metronomeBpm, clamped)
+        _uiState.update { it.copy(metronomeVolume = clamped) }
+    }
+
+    fun tapMetronomeTempo() {
+        val now = System.currentTimeMillis()
+        val (updatedTaps, computedBpm) = MetronomeMath.recordTap(tapTempoTimestamps, now)
+        tapTempoTimestamps = updatedTaps
+        if (computedBpm != null) {
+            val state = _uiState.value
+            player.setMetronome(state.metronomeEnabled, computedBpm, state.metronomeVolume)
+            _uiState.update { it.copy(metronomeBpm = computedBpm) }
+        }
     }
 
     fun stopVocalRecording() {
@@ -1009,6 +1113,8 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun discardVocalTakeInternal() {
+        countInJob?.cancel()
+        countInJob = null
         settingsPersistJob?.cancel()
         playbackStartedForRecording = false
         vocalRecorder.cancelAndDiscard()
@@ -1023,6 +1129,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 isRecording = false,
+                countInBeatRemaining = null,
                 micLevel = 0f,
                 recordedDurationMs = 0L,
                 vocalTakes = emptyList(),
@@ -1580,7 +1687,8 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                     sampleRate = currentStems.sampleRate,
                     format = format,
                     destinationUri = destinationUri,
-                    vocalOverdub = vocalOverdub
+                    vocalOverdub = vocalOverdub,
+                    masterEq = state.masterEq
                 )
                 _uiState.update {
                     it.copy(
@@ -1623,7 +1731,8 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                     sampleRate = currentStems.sampleRate,
                     format = format,
                     fileName = fileName,
-                    vocalOverdub = vocalOverdub
+                    vocalOverdub = vocalOverdub,
+                    masterEq = state.masterEq
                 )
                 _uiState.update {
                     it.copy(
