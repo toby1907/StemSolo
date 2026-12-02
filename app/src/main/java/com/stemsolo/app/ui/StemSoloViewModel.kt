@@ -25,7 +25,9 @@ import com.stemsolo.app.audio.VocalFxSettings
 import com.stemsolo.app.audio.VocalOverdubInput
 import com.stemsolo.app.audio.VocalRecorder
 import com.stemsolo.app.audio.VocalTakeTrack
+import com.stemsolo.app.lyrics.LrcLibClient
 import com.stemsolo.app.lyrics.LrcParser
+import com.stemsolo.app.lyrics.LrcSearchResult
 import com.stemsolo.app.lyrics.LyricLine
 import com.stemsolo.app.lyrics.LyricsTrack
 import com.stemsolo.app.ml.ModelRepository
@@ -76,6 +78,10 @@ data class StemSoloUiState(
     val lyrics: LyricsTrack? = null,
     val isSyncingLyrics: Boolean = false,
     val syncCursorIndex: Int = 0,
+    val isSearchingLyrics: Boolean = false,
+    val lyricsSearchQuery: String = "",
+    val lyricsSearchResults: List<LrcSearchResult> = emptyList(),
+    val lyricsSearchError: String? = null,
     val playbackSpeed: Float = 1.0f,
     val pitchSemitones: Int = 0,
     val loopStartMs: Long? = null,
@@ -159,6 +165,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
     @Volatile
     private var playbackStartedForRecording = false
     private var settingsPersistJob: Job? = null
+    private var lyricsSearchJob: Job? = null
 
     private var cachedDecodedAudio: DecodedAudio? = null
 
@@ -1055,6 +1062,88 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
 
     fun setGuideVocalsLevel(level: Float) {
         setStemVolume(StemType.VOCALS, level.coerceIn(0f, 0.5f))
+    }
+
+    fun prepareAndSearchOnlineLyrics() {
+        val currentTitle = _uiState.value.stems?.title.orEmpty()
+        val cleaned = LrcLibClient.cleanSearchQuery(currentTitle)
+        _uiState.update {
+            it.copy(
+                lyricsSearchQuery = cleaned,
+                lyricsSearchError = null
+            )
+        }
+        if (cleaned.isNotBlank()) {
+            searchOnlineLyrics(cleaned)
+        }
+    }
+
+    fun updateLyricsSearchQuery(query: String) {
+        _uiState.update { it.copy(lyricsSearchQuery = query) }
+    }
+
+    fun searchOnlineLyrics(query: String = _uiState.value.lyricsSearchQuery) {
+        val q = query.trim()
+        if (q.isEmpty()) {
+            _uiState.update { it.copy(lyricsSearchResults = emptyList(), lyricsSearchError = "Enter a song title or artist name.") }
+            return
+        }
+        val durationMs = _uiState.value.durationMs.takeIf { it > 0L }
+        lyricsSearchJob?.cancel()
+        lyricsSearchJob = viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update {
+                it.copy(
+                    isSearchingLyrics = true,
+                    lyricsSearchQuery = q,
+                    lyricsSearchError = null
+                )
+            }
+            try {
+                val results = LrcLibClient.search(q, durationMs)
+                _uiState.update {
+                    it.copy(
+                        isSearchingLyrics = false,
+                        lyricsSearchResults = results,
+                        lyricsSearchError = if (results.isEmpty()) {
+                            "No lyrics found for \"$q\". Try shortening to \"Artist Title\"."
+                        } else null
+                    )
+                }
+            } catch (_: CancellationException) {
+                // Superseded by newer search
+            } catch (e: Throwable) {
+                val msg = when {
+                    e is java.net.UnknownHostException || e is java.net.ConnectException ->
+                        "No internet connection. You can still import a .LRC file or paste lyrics offline."
+                    e is java.net.SocketTimeoutException ->
+                        "Lyrics server timed out. Tap Search to try again."
+                    else -> e.message ?: "Failed to search lyrics."
+                }
+                _uiState.update {
+                    it.copy(
+                        isSearchingLyrics = false,
+                        lyricsSearchError = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectOnlineLyricsResult(result: LrcSearchResult) {
+        val raw = result.bestLyricsText
+        if (raw.isBlank()) return
+        val parsed = LrcParser.parse(raw, sourceLabel = "LRCLIB")
+        if (parsed.lines.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            applyAndPersistLyrics(
+                parsed,
+                statusText = if (parsed.isSynced) {
+                    "Downloaded & cached synced lyrics (${parsed.lines.size} lines)!"
+                } else {
+                    "Saved plain lyrics (${parsed.lines.size} lines) — tap Sync to time them!"
+                }
+            )
+        }
     }
 
     fun setPlaybackSpeed(speed: Float) {

@@ -33,6 +33,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -71,6 +72,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import com.stemsolo.app.audio.StemType
 import com.stemsolo.app.lyrics.LrcParser
+import com.stemsolo.app.lyrics.LrcSearchResult
 import com.stemsolo.app.lyrics.LyricLine
 import com.stemsolo.app.ui.icons.StudioIcons
 import com.stemsolo.app.ui.theme.CoralVocal
@@ -90,6 +92,7 @@ import com.stemsolo.app.ui.theme.VioletBass
 @Composable
 internal fun KaraokeLyricsCard(
     state: StemSoloUiState,
+    onOpenOnlineSearch: () -> Unit,
     onImportLrcFile: () -> Unit,
     onOpenPasteDialog: () -> Unit,
     onOpenFullScreenStage: () -> Unit,
@@ -191,6 +194,17 @@ internal fun KaraokeLyricsCard(
                         }
                     }
                     IconButton(
+                        onClick = onOpenOnlineSearch,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = StudioIcons.Search,
+                            contentDescription = "Search different lyrics",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    IconButton(
                         onClick = onClearLyrics,
                         modifier = Modifier.size(32.dp)
                     ) {
@@ -205,8 +219,31 @@ internal fun KaraokeLyricsCard(
             }
 
             when {
-                // 1. Empty State — 2 clean pills
+                // 1. Empty State — 1-tap Online Search + 2 offline pills
                 lyrics == null -> {
+                    Button(
+                        onClick = onOpenOnlineSearch,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CyanInstrument,
+                            contentColor = Color(0xFF042F38)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp)
+                    ) {
+                        Icon(
+                            imageVector = StudioIcons.Search,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Find Synced Lyrics Online",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth()
@@ -214,18 +251,18 @@ internal fun KaraokeLyricsCard(
                         OutlinedButton(
                             onClick = onImportLrcFile,
                             shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, CyanInstrument.copy(alpha = 0.55f)),
+                            border = BorderStroke(1.dp, StudioOutline),
                             contentPadding = PaddingValues(horizontal = 10.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(
                                 imageVector = StudioIcons.Upload,
                                 contentDescription = null,
-                                tint = CyanInstrument,
+                                tint = TextPrimary,
                                 modifier = Modifier.size(15.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Import .LRC", color = CyanInstrument, maxLines = 1)
+                            Text("Import .LRC", color = TextPrimary, maxLines = 1)
                         }
                         OutlinedButton(
                             onClick = onOpenPasteDialog,
@@ -906,6 +943,185 @@ internal fun PasteLyricsDialog(
             }
         }
     )
+}
+
+@Composable
+internal fun LyricsSearchSheetContent(
+    state: StemSoloUiState,
+    onQueryChange: (String) -> Unit,
+    onSearch: () -> Unit,
+    onSelectResult: (LrcSearchResult) -> Unit,
+    onFallbackPaste: () -> Unit
+) {
+    Column(
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp)
+    ) {
+        Text(
+            text = "Find Synced Lyrics",
+            style = MaterialTheme.typography.titleLarge,
+            color = TextPrimary
+        )
+        Text(
+            text = "Powered by LRCLIB • Downloaded lyrics are cached locally for 100% offline use.",
+            style = MaterialTheme.typography.labelMedium,
+            color = TextSecondary
+        )
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            OutlinedTextField(
+                value = state.lyricsSearchQuery,
+                onValueChange = onQueryChange,
+                singleLine = true,
+                placeholder = { Text("Artist - Song Title", color = TextMuted) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = StudioIcons.Search,
+                        contentDescription = null,
+                        tint = TextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                shape = RoundedCornerShape(14.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = StudioSurfaceElevated,
+                    unfocusedContainerColor = StudioSurfaceElevated,
+                    focusedBorderColor = CyanInstrument,
+                    unfocusedBorderColor = StudioOutline,
+                    focusedTextColor = TextPrimary,
+                    unfocusedTextColor = TextPrimary,
+                    cursorColor = CyanInstrument
+                ),
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = onSearch,
+                enabled = !state.isSearchingLyrics && state.lyricsSearchQuery.isNotBlank(),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = CyanInstrument,
+                    contentColor = Color(0xFF042F38)
+                ),
+                contentPadding = PaddingValues(horizontal = 14.dp),
+                modifier = Modifier.height(54.dp)
+            ) {
+                Text("Go", fontWeight = FontWeight.Bold)
+            }
+        }
+
+        when {
+            state.isSearchingLyrics -> {
+                Row(
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 28.dp)
+                ) {
+                    CircularProgressIndicator(
+                        color = CyanInstrument,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text("Searching synced lyrics...", color = TextSecondary)
+                }
+            }
+
+            state.lyricsSearchError != null -> {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = StudioSurfaceElevated,
+                    border = BorderStroke(1.dp, StudioOutline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(14.dp)
+                    ) {
+                        Text(
+                            text = state.lyricsSearchError,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextSecondary
+                        )
+                        TextButton(onClick = onFallbackPaste) {
+                            Text("Paste or Tap-to-Sync Manually", color = CyanInstrument)
+                        }
+                    }
+                }
+            }
+
+            state.lyricsSearchResults.isNotEmpty() -> {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(300.dp)
+                ) {
+                    itemsIndexed(state.lyricsSearchResults) { _, item ->
+                        Surface(
+                            onClick = { onSelectResult(item) },
+                            shape = RoundedCornerShape(14.dp),
+                            color = StudioSurfaceElevated,
+                            border = BorderStroke(
+                                1.dp,
+                                if (item.hasSyncedLyrics) CyanInstrument.copy(alpha = 0.45f) else StudioOutline
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.trackName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val sub = buildList {
+                                        add(item.artistName)
+                                        if (item.durationSec > 0) add(formatStageTime(item.durationSec * 1000L))
+                                        if (item.albumName.isNotBlank()) add(item.albumName)
+                                    }.joinToString(" • ")
+                                    Text(
+                                        text = sub,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = if (item.hasSyncedLyrics) CyanInstrumentDim else StudioSurface
+                                ) {
+                                    Text(
+                                        text = if (item.hasSyncedLyrics) "SYNCED" else "PLAIN",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (item.hasSyncedLyrics) CyanInstrument else TextMuted,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 private fun formatStageTime(ms: Long): String {

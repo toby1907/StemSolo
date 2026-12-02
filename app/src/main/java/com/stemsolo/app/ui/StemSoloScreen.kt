@@ -145,6 +145,7 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
     var trackPendingDelete by remember { mutableStateOf<SavedTrack?>(null) }
     var trackPendingRename by remember { mutableStateOf<SavedTrack?>(null) }
     var showPasteLyricsDialog by remember { mutableStateOf(false) }
+    var showLyricsSearchSheet by remember { mutableStateOf(false) }
     var showFullScreenKaraoke by remember { mutableStateOf(false) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -494,6 +495,10 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                                 onToggleVocalMixGlue = viewModel::toggleVocalMixGlue,
                                 onAuditionVocalTake = viewModel::auditionVocalTakeFromStart,
                                 onDiscardVocalTake = viewModel::discardVocalTake,
+                                onOpenOnlineLyricsSearch = {
+                                    showLyricsSearchSheet = true
+                                    viewModel.prepareAndSearchOnlineLyrics()
+                                },
                                 onImportLrcFile = { lyricsPicker.launch(arrayOf("*/*")) },
                                 onOpenPasteLyrics = { showPasteLyricsDialog = true },
                                 onOpenFullScreenKaraoke = { showFullScreenKaraoke = true },
@@ -626,6 +631,29 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                 }
             }
         )
+    }
+
+    if (showLyricsSearchSheet) {
+        val searchSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showLyricsSearchSheet = false },
+            sheetState = searchSheetState,
+            containerColor = StudioSurface
+        ) {
+            LyricsSearchSheetContent(
+                state = state,
+                onQueryChange = viewModel::updateLyricsSearchQuery,
+                onSearch = { viewModel.searchOnlineLyrics() },
+                onSelectResult = { result ->
+                    showLyricsSearchSheet = false
+                    viewModel.selectOnlineLyricsResult(result)
+                },
+                onFallbackPaste = {
+                    showLyricsSearchSheet = false
+                    showPasteLyricsDialog = true
+                }
+            )
+        }
     }
 
     if (showPasteLyricsDialog) {
@@ -818,6 +846,7 @@ private fun StudioWorkspace(
     onToggleVocalMixGlue: () -> Unit,
     onAuditionVocalTake: () -> Unit,
     onDiscardVocalTake: () -> Unit,
+    onOpenOnlineLyricsSearch: () -> Unit,
     onImportLrcFile: () -> Unit,
     onOpenPasteLyrics: () -> Unit,
     onOpenFullScreenKaraoke: () -> Unit,
@@ -909,6 +938,7 @@ private fun StudioWorkspace(
                         onToggleVocalMixGlue = onToggleVocalMixGlue,
                         onAuditionVocalTake = onAuditionVocalTake,
                         onDiscardVocalTake = onDiscardVocalTake,
+                        onOpenOnlineLyricsSearch = onOpenOnlineLyricsSearch,
                         onImportLrcFile = onImportLrcFile,
                         onOpenPasteLyrics = onOpenPasteLyrics,
                         onOpenFullScreenKaraoke = onOpenFullScreenKaraoke,
@@ -1592,6 +1622,7 @@ private fun SingSubTabContent(
     onToggleVocalMixGlue: () -> Unit,
     onAuditionVocalTake: () -> Unit,
     onDiscardVocalTake: () -> Unit,
+    onOpenOnlineLyricsSearch: () -> Unit,
     onImportLrcFile: () -> Unit,
     onOpenPasteLyrics: () -> Unit,
     onOpenFullScreenKaraoke: () -> Unit,
@@ -1623,6 +1654,7 @@ private fun SingSubTabContent(
     // 0. Auto-Scrolling Karaoke Lyrics & Tap-to-Sync Card
     KaraokeLyricsCard(
         state = state,
+        onOpenOnlineSearch = onOpenOnlineLyricsSearch,
         onImportLrcFile = onImportLrcFile,
         onOpenPasteDialog = onOpenPasteLyrics,
         onOpenFullScreenStage = onOpenFullScreenKaraoke,
