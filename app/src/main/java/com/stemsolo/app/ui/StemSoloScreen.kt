@@ -2468,6 +2468,20 @@ private fun SavedLibrarySection(
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
                                 )
                             }
+                            if (track.hasVocalTake) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = CoralVocalDim
+                                ) {
+                                    Text(
+                                        text = "COVER",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = CoralVocal,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
                         }
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(

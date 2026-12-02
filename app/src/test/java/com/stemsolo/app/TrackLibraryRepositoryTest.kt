@@ -5,11 +5,16 @@ import com.stemsolo.app.audio.SeparatedStems
 import com.stemsolo.app.audio.StemAudioCodec
 import com.stemsolo.app.audio.StemType
 import com.stemsolo.app.audio.TrackLibraryRepository
+import com.stemsolo.app.audio.VocalFxPreset
+import com.stemsolo.app.audio.VocalFxSettings
+import com.stemsolo.app.audio.VocalTakeTrack
 import com.stemsolo.app.audio.WavFileWriter
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -219,6 +224,80 @@ class TrackLibraryRepositoryTest {
             val wav = WavFileWriter.read16Bit(ByteArrayInputStream(wavOut.toByteArray()))
             assertEquals(4, wav.pcm.size)
             assertEquals(0.6f, wav.pcm[0], 1e-2f)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun vocalTakePersistsUpdatesSettingsReloadsAndDeletesCleanly() {
+        val root = File(System.getProperty("java.io.tmpdir"), "stemsolo_vtake_test_${System.currentTimeMillis()}").apply {
+            mkdirs()
+        }
+        val cacheDir = File(root, "cache").apply { mkdirs() }
+        val recCacheDir = File(root, "rec_cache").apply { mkdirs() }
+        val libDir = File(root, "library")
+
+        val fakeCodec = object : StemAudioCodec {
+            override val fileExtension: String = "gzpcm"
+            override fun encodePcm16(pcm16File: File, sampleRate: Int, outputFile: File, onProgress: (Float) -> Unit) {
+                GZIPOutputStream(outputFile.outputStream()).use { gz -> pcm16File.inputStream().use { it.copyTo(gz) } }
+                onProgress(1f)
+            }
+            override fun decodeToPcm16(encodedFile: File, outputPcm16File: File) {
+                GZIPInputStream(encodedFile.inputStream()).use { gz -> outputPcm16File.outputStream().use { gz.copyTo(it) } }
+            }
+        }
+
+        try {
+            val repo = TrackLibraryRepository(libDir, stemCodec = fakeCodec)
+            val instFile = File(cacheDir, "inst.pcm").also { PcmFileIo.writeFloatArrayToFile(it, FloatArray(1024 * 2) { 0.2f }) }
+            val voxFile = File(cacheDir, "vox.pcm").also { PcmFileIo.writeFloatArrayToFile(it, FloatArray(1024 * 2) { 0.1f }) }
+            val saved = repo.save(
+                SeparatedStems(
+                    title = "Sing Along Song",
+                    sampleRate = 44100,
+                    frameCount = 1024,
+                    durationMs = 23_000L,
+                    instrumentalFile = instFile,
+                    vocalsFile = voxFile,
+                    waveformPeaks = listOf(0.4f, 0.7f),
+                    engineName = "Test Engine",
+                    isNeuralModel = true,
+                    processingTimeMs = 1000L
+                )
+            )
+            assertFalse(repo.listAll().single().hasVocalTake)
+
+            // Save vocal take with Warm R&B FX
+            val takeFloats = FloatArray(512 * 2) { 0.35f }
+            val takeFile = File(cacheDir, "my_take.pcm").also { PcmFileIo.writeFloatArrayToFile(it, takeFloats) }
+            val take = VocalTakeTrack(pcmFile = takeFile, startFrame = 256, frameCount = 512, sampleRate = 44100)
+            val fx = VocalFxSettings.fromPreset(VocalFxPreset.WARM_RNB).copy(reverbMix = 0.42f, clarity = 0.85f)
+
+            assertTrue(repo.saveVocalTake(saved.id, take, gain = 1.2f, offsetMs = -60, fxSettings = fx))
+            assertTrue(repo.listAll().single().hasVocalTake)
+
+            // Update settings without re-encoding
+            val updatedFx = VocalFxSettings.fromPreset(VocalFxPreset.ARENA_LIVE).copy(mixGlueEnabled = false)
+            assertTrue(repo.updateVocalTakeSettings(saved.id, gain = 0.9f, offsetMs = -40, fxSettings = updatedFx))
+
+            // Reload and verify audio + updated metadata
+            val reloaded = repo.loadVocalTakeForPlayback(saved.id, recCacheDir)
+            assertNotNull(reloaded)
+            assertEquals(256, reloaded!!.take.startFrame)
+            assertEquals(512, reloaded.take.frameCount)
+            assertEquals(0.9f, reloaded.gain, 1e-3f)
+            assertEquals(-40, reloaded.offsetMs)
+            assertEquals(VocalFxPreset.ARENA_LIVE, reloaded.fxSettings.preset)
+            assertFalse(reloaded.fxSettings.mixGlueEnabled)
+            val pcm = PcmFileIo.readFileToFloatArray(reloaded.take.pcmFile)
+            assertEquals(0.35f, pcm[0], 1e-3f)
+
+            // Delete vocal take and confirm COVER flag clears
+            repo.deleteVocalTake(saved.id)
+            assertFalse(repo.listAll().single().hasVocalTake)
+            assertNull(repo.loadVocalTakeForPlayback(saved.id, recCacheDir))
         } finally {
             root.deleteRecursively()
         }
