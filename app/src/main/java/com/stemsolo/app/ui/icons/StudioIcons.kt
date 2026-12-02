@@ -433,6 +433,38 @@ object StudioIcons {
         }
     }
 
+    val Lyrics: ImageVector by lazy {
+        icon("Lyrics") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4f, 6f); horizontalLineTo(17f)
+                moveTo(4f, 11f); horizontalLineTo(20f)
+                moveTo(4f, 16f); horizontalLineTo(14f)
+                moveTo(4f, 20f); horizontalLineTo(10f)
+            }
+        }
+    }
+
+    val Fullscreen: ImageVector by lazy {
+        icon("Fullscreen") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4f, 9f); verticalLineTo(4f); horizontalLineTo(9f)
+                moveTo(15f, 4f); horizontalLineTo(20f); verticalLineTo(9f)
+                moveTo(20f, 15f); verticalLineTo(20f); horizontalLineTo(15f)
+                moveTo(9f, 20f); horizontalLineTo(4f); verticalLineTo(15f)
+            }
+        }
+    }
+
     private inline fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector {
         return ImageVector.Builder(
             name = name,

@@ -25,6 +25,9 @@ import com.stemsolo.app.audio.VocalFxSettings
 import com.stemsolo.app.audio.VocalOverdubInput
 import com.stemsolo.app.audio.VocalRecorder
 import com.stemsolo.app.audio.VocalTakeTrack
+import com.stemsolo.app.lyrics.LrcParser
+import com.stemsolo.app.lyrics.LyricLine
+import com.stemsolo.app.lyrics.LyricsTrack
 import com.stemsolo.app.ml.ModelRepository
 import com.stemsolo.app.ml.TFLiteModelSource
 import com.stemsolo.app.service.StemSessionHolder
@@ -70,6 +73,9 @@ data class StemSoloUiState(
     val isVocalTakeMuted: Boolean = false,
     val vocalTakeOffsetMs: Int = RecordingAlignment.DEFAULT_OFFSET_MS,
     val vocalFx: VocalFxSettings = VocalFxSettings(),
+    val lyrics: LyricsTrack? = null,
+    val isSyncingLyrics: Boolean = false,
+    val syncCursorIndex: Int = 0,
     val playbackSpeed: Float = 1.0f,
     val pitchSemitones: Int = 0,
     val loopStartMs: Long? = null,
@@ -340,6 +346,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
             try {
                 val playableStems = libraryRepository.prepareForPlayback(track, playbackCacheDir)
                 val restoredVocal = libraryRepository.loadVocalTakeForPlayback(track.id, recordingCacheDir)
+                val restoredLyrics = libraryRepository.loadLyrics(track.id)
                 val initialVolumes = StemSoloUiState.defaultInstrumentalVolumes()
                 player.load(playableStems)
                 player.setStemGains(initialVolumes)
@@ -378,6 +385,9 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                         isVocalTakeMuted = false,
                         vocalTakeOffsetMs = restoredVocal?.offsetMs ?: RecordingAlignment.DEFAULT_OFFSET_MS,
                         vocalFx = restoredVocal?.fxSettings ?: VocalFxSettings(),
+                        lyrics = restoredLyrics,
+                        isSyncingLyrics = false,
+                        syncCursorIndex = 0,
                         statusMessage = if (restoredVocal != null) {
                             "Restored saved vocal take (${formatElapsed(restoredVocal.take.durationMs)})"
                         } else {
@@ -419,6 +429,8 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                     isPlaying = if (isActive) false else state.isPlaying,
                     positionMs = if (isActive) 0L else state.positionMs,
                     durationMs = if (isActive) 0L else state.durationMs,
+                    lyrics = if (isActive) null else state.lyrics,
+                    isSyncingLyrics = if (isActive) false else state.isSyncingLyrics,
                     statusMessage = "Deleted '${track.title}' from library"
                 )
             }
@@ -540,6 +552,9 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                 mutedStems = emptySet(),
                 soloStem = null,
                 activePreset = MixPreset.INSTRUMENTS_ONLY,
+                lyrics = null,
+                isSyncingLyrics = false,
+                syncCursorIndex = 0,
                 statusMessage = "Saved & isolated in ${formatElapsed(playableStems.processingTimeMs)}"
             )
         }
@@ -810,6 +825,236 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         val target = (_uiState.value.positionMs + deltaMs).coerceIn(0L, _uiState.value.durationMs)
         player.seekToMs(target)
         StemSessionHolder.notifySeeked()
+    }
+
+    fun seekToMs(targetMs: Long) {
+        val duration = _uiState.value.durationMs
+        if (duration <= 0L) return
+        val clamped = targetMs.coerceIn(0L, duration)
+        player.seekToMs(clamped)
+        StemSessionHolder.notifySeeked()
+    }
+
+    fun importLyricsFromUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val raw = appContext.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
+                    it.readText()
+                } ?: throw IllegalStateException("Could not read lyrics file.")
+                val parsed = LrcParser.parse(raw, sourceLabel = "LRC File")
+                if (parsed.lines.isEmpty()) {
+                    _uiState.update { it.copy(errorMessage = "No lyric lines found in that file.") }
+                    return@launch
+                }
+                applyAndPersistLyrics(
+                    parsed,
+                    statusText = if (parsed.isSynced) {
+                        "Loaded ${parsed.lines.size} synced lyric lines"
+                    } else {
+                        "Loaded ${parsed.lines.size} lines — tap Sync to timestamp!"
+                    }
+                )
+            } catch (e: Throwable) {
+                _uiState.update { it.copy(errorMessage = e.message ?: "Failed to import lyrics file.") }
+            }
+        }
+    }
+
+    fun savePastedLyrics(rawText: String) {
+        val parsed = LrcParser.parse(rawText, sourceLabel = "Pasted")
+        if (parsed.lines.isEmpty()) {
+            _uiState.update { it.copy(errorMessage = "Paste at least one line of lyrics.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            applyAndPersistLyrics(
+                parsed,
+                statusText = if (parsed.isSynced) {
+                    "Saved ${parsed.lines.size} synced lyric lines"
+                } else {
+                    "Saved ${parsed.lines.size} lines — use Tap-to-Sync to time them!"
+                }
+            )
+        }
+    }
+
+    private fun applyAndPersistLyrics(lyrics: LyricsTrack, statusText: String) {
+        val trackId = _uiState.value.activeTrackId
+        if (trackId != null) {
+            libraryRepository.saveLyrics(trackId, lyrics)
+            val updatedLibrary = libraryRepository.listAll()
+            _uiState.update {
+                it.copy(
+                    lyrics = lyrics,
+                    isSyncingLyrics = false,
+                    syncCursorIndex = 0,
+                    savedTracks = updatedLibrary,
+                    statusMessage = statusText
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    lyrics = lyrics,
+                    isSyncingLyrics = false,
+                    syncCursorIndex = 0,
+                    statusMessage = statusText
+                )
+            }
+        }
+    }
+
+    fun nudgeLyricsOffset(deltaMs: Int) {
+        val current = _uiState.value.lyrics ?: return
+        val nextOffset = LrcParser.clampOffsetMs(current.offsetMs + deltaMs)
+        val updated = current.copy(offsetMs = nextOffset)
+        _uiState.update { it.copy(lyrics = updated) }
+        val trackId = _uiState.value.activeTrackId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            libraryRepository.updateLyricsOffset(trackId, nextOffset)
+        }
+    }
+
+    fun resetLyricsOffset() {
+        val current = _uiState.value.lyrics ?: return
+        if (current.offsetMs == 0) return
+        val updated = current.copy(offsetMs = 0)
+        _uiState.update { it.copy(lyrics = updated) }
+        val trackId = _uiState.value.activeTrackId ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            libraryRepository.updateLyricsOffset(trackId, 0)
+        }
+    }
+
+    fun seekToLyricLine(line: LyricLine) {
+        if (!line.isTimestamped) return
+        val offset = _uiState.value.lyrics?.offsetMs ?: 0
+        val targetMs = (line.timestampMs - offset).coerceAtLeast(0L)
+        seekToMs(targetMs)
+    }
+
+    fun startTapToSync() {
+        val current = _uiState.value.lyrics ?: return
+        if (current.lines.isEmpty()) return
+        val resetLines = current.lines.map { it.copy(timestampMs = -1L) }
+        val working = current.copy(lines = resetLines, offsetMs = 0, isSynced = false)
+        _uiState.update {
+            it.copy(
+                lyrics = working,
+                isSyncingLyrics = true,
+                syncCursorIndex = 0
+            )
+        }
+        player.seekToMs(0L)
+        StemSessionHolder.notifySeeked()
+        if (!player.playbackState.value.isPlaying) {
+            player.play()
+            StemSoloService.startOrSync(appContext)
+        }
+    }
+
+    fun stampNextLyricLine() {
+        val state = _uiState.value
+        val current = state.lyrics ?: return
+        if (!state.isSyncingLyrics) return
+        val idx = state.syncCursorIndex
+        if (idx !in current.lines.indices) return
+
+        val stampedPosMs = state.positionMs.coerceAtLeast(0L)
+        val updatedLines = current.lines.toMutableList()
+        updatedLines[idx] = updatedLines[idx].copy(timestampMs = stampedPosMs)
+
+        val nextIdx = idx + 1
+        if (nextIdx >= updatedLines.size) {
+            val finalized = current.copy(
+                lines = updatedLines.sortedBy { it.timestampMs },
+                isSynced = true,
+                sourceLabel = "Synced"
+            )
+            viewModelScope.launch(Dispatchers.IO) {
+                applyAndPersistLyrics(finalized, statusText = "All ${finalized.lines.size} lines synced & saved!")
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    lyrics = current.copy(lines = updatedLines),
+                    syncCursorIndex = nextIdx
+                )
+            }
+        }
+    }
+
+    fun undoLastLyricStamp() {
+        val state = _uiState.value
+        val current = state.lyrics ?: return
+        if (!state.isSyncingLyrics || state.syncCursorIndex <= 0) return
+        val prevIdx = state.syncCursorIndex - 1
+        val updatedLines = current.lines.toMutableList()
+        val prevTimestamp = updatedLines[prevIdx].timestampMs
+        updatedLines[prevIdx] = updatedLines[prevIdx].copy(timestampMs = -1L)
+        _uiState.update {
+            it.copy(
+                lyrics = current.copy(lines = updatedLines),
+                syncCursorIndex = prevIdx
+            )
+        }
+        if (prevTimestamp > 1500L) {
+            seekToMs(prevTimestamp - 1500L)
+        }
+    }
+
+    fun finishTapToSync() {
+        val state = _uiState.value
+        val current = state.lyrics ?: return
+        val stampedOnly = current.lines.filter { it.isTimestamped }.sortedBy { it.timestampMs }
+        if (stampedOnly.isEmpty()) {
+            _uiState.update { it.copy(isSyncingLyrics = false, syncCursorIndex = 0) }
+            return
+        }
+        val finalized = current.copy(
+            lines = stampedOnly,
+            isSynced = true,
+            sourceLabel = "Synced"
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            applyAndPersistLyrics(finalized, statusText = "Saved ${finalized.lines.size} synced lyric lines!")
+        }
+    }
+
+    fun cancelTapToSync() {
+        val trackId = _uiState.value.activeTrackId
+        _uiState.update { it.copy(isSyncingLyrics = false, syncCursorIndex = 0) }
+        if (trackId != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val saved = libraryRepository.loadLyrics(trackId)
+                if (saved != null) {
+                    _uiState.update { it.copy(lyrics = saved) }
+                }
+            }
+        }
+    }
+
+    fun clearLyrics() {
+        val trackId = _uiState.value.activeTrackId
+        _uiState.update {
+            it.copy(
+                lyrics = null,
+                isSyncingLyrics = false,
+                syncCursorIndex = 0,
+                statusMessage = "Lyrics removed."
+            )
+        }
+        if (trackId != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                libraryRepository.deleteLyrics(trackId)
+                val updatedLibrary = libraryRepository.listAll()
+                _uiState.update { it.copy(savedTracks = updatedLibrary) }
+            }
+        }
+    }
+
+    fun setGuideVocalsLevel(level: Float) {
+        setStemVolume(StemType.VOCALS, level.coerceIn(0f, 0.5f))
     }
 
     fun setPlaybackSpeed(speed: Float) {

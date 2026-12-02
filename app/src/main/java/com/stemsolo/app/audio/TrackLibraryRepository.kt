@@ -1,5 +1,7 @@
 package com.stemsolo.app.audio
 
+import com.stemsolo.app.lyrics.LrcParser
+import com.stemsolo.app.lyrics.LyricsTrack
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -30,7 +32,8 @@ data class SavedTrack(
     val isCompressed: Boolean,
     val waveformPeaks: List<Float>,
     val stemFiles: Map<StemType, File>,
-    val hasVocalTake: Boolean = false
+    val hasVocalTake: Boolean = false,
+    val hasLyrics: Boolean = false
 ) {
     val isFourStem: Boolean
         get() = StemType.DRUMS in stemFiles && StemType.BASS in stemFiles && StemType.OTHER in stemFiles
@@ -413,6 +416,78 @@ class TrackLibraryRepository(
         File(trackDir, "vocal_take.m4a").delete()
     }
 
+    /**
+     * Persists synced or unsynced karaoke lyrics inside the saved track's directory.
+     */
+    fun saveLyrics(trackId: String, lyrics: LyricsTrack): Boolean {
+        val trackDir = File(libraryRoot, trackId)
+        if (!trackDir.isDirectory || lyrics.lines.isEmpty()) return false
+        return try {
+            val lrcFile = File(trackDir, FILE_LYRICS_LRC)
+            lrcFile.writeText(LrcParser.serializeToLrc(lyrics), Charsets.UTF_8)
+
+            val props = Properties().apply {
+                setProperty(KEY_LYRICS_OFFSET_MS, LrcParser.clampOffsetMs(lyrics.offsetMs).toString())
+                setProperty(KEY_LYRICS_SYNCED, lyrics.isSynced.toString())
+                setProperty(KEY_LYRICS_SOURCE, lyrics.sourceLabel)
+            }
+            OutputStreamWriter(FileOutputStream(File(trackDir, FILE_LYRICS_META)), Charsets.UTF_8).use { writer ->
+                props.store(writer, "StemSolo Saved Lyrics")
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun updateLyricsOffset(trackId: String, offsetMs: Int): Boolean {
+        val metaFile = File(File(libraryRoot, trackId), FILE_LYRICS_META)
+        if (!metaFile.isFile) return false
+        return try {
+            val props = Properties()
+            InputStreamReader(FileInputStream(metaFile), Charsets.UTF_8).use { props.load(it) }
+            props.setProperty(KEY_LYRICS_OFFSET_MS, LrcParser.clampOffsetMs(offsetMs).toString())
+            OutputStreamWriter(FileOutputStream(metaFile), Charsets.UTF_8).use { writer ->
+                props.store(writer, "StemSolo Saved Lyrics")
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun loadLyrics(trackId: String): LyricsTrack? {
+        val trackDir = File(libraryRoot, trackId)
+        val lrcFile = File(trackDir, FILE_LYRICS_LRC)
+        if (!lrcFile.isFile || lrcFile.length() <= 0L) return null
+        return try {
+            val raw = lrcFile.readText(Charsets.UTF_8)
+            val metaFile = File(trackDir, FILE_LYRICS_META)
+            var sourceLabel = "Saved"
+            var savedOffset: Int? = null
+            if (metaFile.isFile) {
+                val props = Properties()
+                InputStreamReader(FileInputStream(metaFile), Charsets.UTF_8).use { props.load(it) }
+                sourceLabel = props.getProperty(KEY_LYRICS_SOURCE)?.takeIf { it.isNotBlank() } ?: "Saved"
+                savedOffset = props.getProperty(KEY_LYRICS_OFFSET_MS)?.toIntOrNull()
+            }
+            val parsed = LrcParser.parse(raw, sourceLabel = sourceLabel)
+            if (parsed.lines.isEmpty()) return null
+            parsed.copy(
+                offsetMs = LrcParser.clampOffsetMs(savedOffset ?: parsed.offsetMs)
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun deleteLyrics(trackId: String) {
+        val trackDir = File(libraryRoot, trackId)
+        if (!trackDir.isDirectory) return
+        File(trackDir, FILE_LYRICS_LRC).delete()
+        File(trackDir, FILE_LYRICS_META).delete()
+    }
+
     private fun writeVocalTakeSettingsProps(
         props: Properties,
         gain: Float,
@@ -498,7 +573,10 @@ class TrackLibraryRepository(
             }
 
             val vocalTakeFile = findVocalTakeFile(dir)
-            val totalSizeBytes = stemFiles.values.sumOf { it.length() } + (vocalTakeFile?.length() ?: 0L)
+            val lyricsFile = File(dir, FILE_LYRICS_LRC).takeIf { it.isFile && it.length() > 0L }
+            val totalSizeBytes = stemFiles.values.sumOf { it.length() } +
+                (vocalTakeFile?.length() ?: 0L) +
+                (lyricsFile?.length() ?: 0L)
 
             SavedTrack(
                 id = id,
@@ -514,7 +592,8 @@ class TrackLibraryRepository(
                 isCompressed = isCompressed,
                 waveformPeaks = peaks,
                 stemFiles = stemFiles,
-                hasVocalTake = vocalTakeFile != null
+                hasVocalTake = vocalTakeFile != null,
+                hasLyrics = lyricsFile != null
             )
         } catch (_: Exception) {
             null
@@ -536,6 +615,8 @@ class TrackLibraryRepository(
         private const val FILE_VOCALS_PCM = "vocals.pcm"
         private const val FILE_VOCAL_TAKE_META = "vocal_take.properties"
         private const val FILE_VOCAL_TAKE_PCM = "vocal_take.pcm"
+        private const val FILE_LYRICS_LRC = "lyrics.lrc"
+        private const val FILE_LYRICS_META = "lyrics.properties"
 
         private const val KEY_ID = "id"
         private const val KEY_TITLE = "title"
@@ -565,5 +646,9 @@ class TrackLibraryRepository(
         private const val KEY_VTAKE_FX_CLARITY = "fxClarity"
         private const val KEY_VTAKE_FX_COMP = "fxCompression"
         private const val KEY_VTAKE_FX_GLUE = "fxMixGlue"
+
+        private const val KEY_LYRICS_OFFSET_MS = "offsetMs"
+        private const val KEY_LYRICS_SYNCED = "isSynced"
+        private const val KEY_LYRICS_SOURCE = "sourceLabel"
     }
 }

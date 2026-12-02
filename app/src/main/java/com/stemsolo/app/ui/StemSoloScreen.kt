@@ -99,6 +99,8 @@ import com.stemsolo.app.audio.SeparatedStems
 import com.stemsolo.app.audio.SeparationProgress
 import com.stemsolo.app.audio.StemType
 import com.stemsolo.app.audio.VocalFxPreset
+import com.stemsolo.app.lyrics.LrcParser
+import com.stemsolo.app.lyrics.LyricLine
 import com.stemsolo.app.ui.icons.StudioIcons
 import com.stemsolo.app.ui.theme.AmberDrums
 import com.stemsolo.app.ui.theme.AmberDrumsDim
@@ -142,6 +144,8 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
     var selectedExportFormat by remember { mutableStateOf(ExportFormat.M4A) }
     var trackPendingDelete by remember { mutableStateOf<SavedTrack?>(null) }
     var trackPendingRename by remember { mutableStateOf<SavedTrack?>(null) }
+    var showPasteLyricsDialog by remember { mutableStateOf(false) }
+    var showFullScreenKaraoke by remember { mutableStateOf(false) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -199,6 +203,28 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
         contract = ActivityResultContracts.CreateDocument(ExportFormat.WAV.mimeType)
     ) { uri ->
         if (uri != null) viewModel.exportCurrentMix(uri, ExportFormat.WAV)
+    }
+
+    val lyricsPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.importLyricsFromUri(uri)
+    }
+
+    val handleToggleRecording: () -> Unit = {
+        if (state.isRecording) {
+            viewModel.stopVocalRecording()
+        } else {
+            val hasMic = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasMic) {
+                viewModel.startVocalRecording()
+            } else {
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
     }
 
     val handlePlayPause: () -> Unit = {
@@ -456,21 +482,7 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                                 onSetLoopB = viewModel::setLoopEnd,
                                 onToggleLoop = viewModel::toggleLoopEnabled,
                                 onClearLoop = viewModel::clearLoop,
-                                onToggleRecording = {
-                                    if (state.isRecording) {
-                                        viewModel.stopVocalRecording()
-                                    } else {
-                                        val hasMic = ContextCompat.checkSelfPermission(
-                                            context,
-                                            Manifest.permission.RECORD_AUDIO
-                                        ) == PackageManager.PERMISSION_GRANTED
-                                        if (hasMic) {
-                                            viewModel.startVocalRecording()
-                                        } else {
-                                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                        }
-                                    }
-                                },
+                                onToggleRecording = handleToggleRecording,
                                 onVocalTakeGainChange = viewModel::setVocalTakeGain,
                                 onToggleVocalTakeMute = viewModel::toggleVocalTakeMute,
                                 onVocalTakeOffsetChange = viewModel::setVocalTakeOffsetMs,
@@ -482,6 +494,18 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                                 onToggleVocalMixGlue = viewModel::toggleVocalMixGlue,
                                 onAuditionVocalTake = viewModel::auditionVocalTakeFromStart,
                                 onDiscardVocalTake = viewModel::discardVocalTake,
+                                onImportLrcFile = { lyricsPicker.launch(arrayOf("*/*")) },
+                                onOpenPasteLyrics = { showPasteLyricsDialog = true },
+                                onOpenFullScreenKaraoke = { showFullScreenKaraoke = true },
+                                onSeekToLyricLine = viewModel::seekToLyricLine,
+                                onNudgeLyricsOffset = viewModel::nudgeLyricsOffset,
+                                onResetLyricsOffset = viewModel::resetLyricsOffset,
+                                onStartTapToSync = viewModel::startTapToSync,
+                                onStampNextLyricLine = viewModel::stampNextLyricLine,
+                                onUndoLyricStamp = viewModel::undoLastLyricStamp,
+                                onFinishTapToSync = viewModel::finishTapToSync,
+                                onCancelTapToSync = viewModel::cancelTapToSync,
+                                onClearLyrics = viewModel::clearLyrics,
                                 onOpenExportSheet = { showExportSheet = true }
                             )
                         }
@@ -601,6 +625,33 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                     Text("Cancel", color = TextSecondary)
                 }
             }
+        )
+    }
+
+    if (showPasteLyricsDialog) {
+        val existingText = state.lyrics?.let { LrcParser.serializeToLrc(it) }.orEmpty()
+        PasteLyricsDialog(
+            initialText = existingText,
+            onDismiss = { showPasteLyricsDialog = false },
+            onSave = { raw ->
+                showPasteLyricsDialog = false
+                viewModel.savePastedLyrics(raw)
+            }
+        )
+    }
+
+    if (showFullScreenKaraoke && state.lyrics != null && state.stems != null) {
+        KaraokeFullScreenStage(
+            state = state,
+            onDismiss = { showFullScreenKaraoke = false },
+            onTogglePlayPause = handlePlayPause,
+            onSkipBack = { viewModel.skipByMs(-10_000L) },
+            onToggleRecording = handleToggleRecording,
+            onSeekToLine = viewModel::seekToLyricLine,
+            onNudgeOffset = viewModel::nudgeLyricsOffset,
+            onResetOffset = viewModel::resetLyricsOffset,
+            onGuideVocalsChange = viewModel::setGuideVocalsLevel,
+            onAdjustPitch = viewModel::adjustPitchSemitones
         )
     }
 
@@ -767,10 +818,22 @@ private fun StudioWorkspace(
     onToggleVocalMixGlue: () -> Unit,
     onAuditionVocalTake: () -> Unit,
     onDiscardVocalTake: () -> Unit,
+    onImportLrcFile: () -> Unit,
+    onOpenPasteLyrics: () -> Unit,
+    onOpenFullScreenKaraoke: () -> Unit,
+    onSeekToLyricLine: (LyricLine) -> Unit,
+    onNudgeLyricsOffset: (Int) -> Unit,
+    onResetLyricsOffset: () -> Unit,
+    onStartTapToSync: () -> Unit,
+    onStampNextLyricLine: () -> Unit,
+    onUndoLyricStamp: () -> Unit,
+    onFinishTapToSync: () -> Unit,
+    onCancelTapToSync: () -> Unit,
+    onClearLyrics: () -> Unit,
     onOpenExportSheet: () -> Unit
 ) {
     val hasActivePractice = state.isLoopEnabled || state.playbackSpeed != 1.0f || state.pitchSemitones != 0
-    val hasActiveSing = state.isRecording || state.vocalTake != null
+    val hasActiveSing = state.isRecording || state.vocalTake != null || state.lyrics != null
 
     Column(
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -846,6 +909,18 @@ private fun StudioWorkspace(
                         onToggleVocalMixGlue = onToggleVocalMixGlue,
                         onAuditionVocalTake = onAuditionVocalTake,
                         onDiscardVocalTake = onDiscardVocalTake,
+                        onImportLrcFile = onImportLrcFile,
+                        onOpenPasteLyrics = onOpenPasteLyrics,
+                        onOpenFullScreenKaraoke = onOpenFullScreenKaraoke,
+                        onSeekToLyricLine = onSeekToLyricLine,
+                        onNudgeLyricsOffset = onNudgeLyricsOffset,
+                        onResetLyricsOffset = onResetLyricsOffset,
+                        onStartTapToSync = onStartTapToSync,
+                        onStampNextLyricLine = onStampNextLyricLine,
+                        onUndoLyricStamp = onUndoLyricStamp,
+                        onFinishTapToSync = onFinishTapToSync,
+                        onCancelTapToSync = onCancelTapToSync,
+                        onClearLyrics = onClearLyrics,
                         onOpenExportSheet = onOpenExportSheet
                     )
                 }
@@ -1517,6 +1592,18 @@ private fun SingSubTabContent(
     onToggleVocalMixGlue: () -> Unit,
     onAuditionVocalTake: () -> Unit,
     onDiscardVocalTake: () -> Unit,
+    onImportLrcFile: () -> Unit,
+    onOpenPasteLyrics: () -> Unit,
+    onOpenFullScreenKaraoke: () -> Unit,
+    onSeekToLyricLine: (LyricLine) -> Unit,
+    onNudgeLyricsOffset: (Int) -> Unit,
+    onResetLyricsOffset: () -> Unit,
+    onStartTapToSync: () -> Unit,
+    onStampNextLyricLine: () -> Unit,
+    onUndoLyricStamp: () -> Unit,
+    onFinishTapToSync: () -> Unit,
+    onCancelTapToSync: () -> Unit,
+    onClearLyrics: () -> Unit,
     onOpenExportSheet: () -> Unit
 ) {
     var showFineTune by remember { mutableStateOf(false) }
@@ -1531,6 +1618,23 @@ private fun SingSubTabContent(
         targetValue = if (state.isPlaying && !state.isVocalTakeMuted) state.vocalTakeLevel else 0f,
         animationSpec = tween(durationMillis = 85),
         label = "takeVu"
+    )
+
+    // 0. Auto-Scrolling Karaoke Lyrics & Tap-to-Sync Card
+    KaraokeLyricsCard(
+        state = state,
+        onImportLrcFile = onImportLrcFile,
+        onOpenPasteDialog = onOpenPasteLyrics,
+        onOpenFullScreenStage = onOpenFullScreenKaraoke,
+        onSeekToLine = onSeekToLyricLine,
+        onNudgeOffset = onNudgeLyricsOffset,
+        onResetOffset = onResetLyricsOffset,
+        onStartTapToSync = onStartTapToSync,
+        onStampNextLine = onStampNextLyricLine,
+        onUndoStamp = onUndoLyricStamp,
+        onFinishSync = onFinishTapToSync,
+        onCancelSync = onCancelTapToSync,
+        onClearLyrics = onClearLyrics
     )
 
     // 1. Recording Card
