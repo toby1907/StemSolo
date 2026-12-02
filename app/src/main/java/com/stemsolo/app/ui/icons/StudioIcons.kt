@@ -403,6 +403,36 @@ object StudioIcons {
         }
     }
 
+    val Sliders: ImageVector by lazy {
+        icon("Sliders") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round
+            ) {
+                moveTo(6f, 4f); verticalLineTo(20f)
+                moveTo(12f, 4f); verticalLineTo(20f)
+                moveTo(18f, 4f); verticalLineTo(20f)
+                moveTo(4f, 9f); horizontalLineTo(8f)
+                moveTo(10f, 15f); horizontalLineTo(14f)
+                moveTo(16f, 10f); horizontalLineTo(20f)
+            }
+        }
+    }
+
+    val Plus: ImageVector by lazy {
+        icon("Plus") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2.1f,
+                strokeLineCap = StrokeCap.Round
+            ) {
+                moveTo(12f, 5f); verticalLineTo(19f)
+                moveTo(5f, 12f); horizontalLineTo(19f)
+            }
+        }
+    }
+
     private inline fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector {
         return ImageVector.Builder(
             name = name,
