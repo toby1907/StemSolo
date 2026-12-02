@@ -478,6 +478,7 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
                                 onPreviousTrack = viewModel::skipToPreviousTrack,
                                 onNextTrack = viewModel::skipToNextTrack,
                                 onCycleRepeatMode = viewModel::cycleRepeatMode,
+                                onToggleShuffle = viewModel::toggleShuffle,
                                 onSelectPreset = viewModel::selectPreset,
                                 onStemVolumeChange = viewModel::setStemVolume,
                                 onToggleStemMute = viewModel::toggleStemMute,
@@ -680,6 +681,7 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
             onDismiss = { showFullScreenKaraoke = false },
             onTogglePlayPause = handlePlayPause,
             onSkipBack = { viewModel.skipByMs(-10_000L) },
+            onNextTrack = viewModel::skipToNextTrack,
             onToggleRecording = handleToggleRecording,
             onSeekToLine = viewModel::seekToLyricLine,
             onNudgeOffset = viewModel::nudgeLyricsOffset,
@@ -848,6 +850,7 @@ private fun StudioWorkspace(
     onPreviousTrack: () -> Unit,
     onNextTrack: () -> Unit,
     onCycleRepeatMode: () -> Unit,
+    onToggleShuffle: () -> Unit,
     onSelectPreset: (MixPreset) -> Unit,
     onStemVolumeChange: (StemType, Float) -> Unit,
     onToggleStemMute: (StemType) -> Unit,
@@ -906,7 +909,8 @@ private fun StudioWorkspace(
             onSkipForward = onSkipForward,
             onPreviousTrack = onPreviousTrack,
             onNextTrack = onNextTrack,
-            onCycleRepeatMode = onCycleRepeatMode
+            onCycleRepeatMode = onCycleRepeatMode,
+            onToggleShuffle = onToggleShuffle
         )
 
         // 2. Focused 3-Mode Studio Segmented Bar (Mixer | Practice | Sing)
@@ -998,7 +1002,8 @@ private fun CompactPlayerDeck(
     onSkipForward: () -> Unit,
     onPreviousTrack: () -> Unit,
     onNextTrack: () -> Unit,
-    onCycleRepeatMode: () -> Unit
+    onCycleRepeatMode: () -> Unit,
+    onToggleShuffle: () -> Unit
 ) {
     Card(
         shape = RoundedCornerShape(20.dp),
@@ -1127,32 +1132,69 @@ private fun CompactPlayerDeck(
                     " • ${trackIndex + 1}/${state.savedTracks.size}"
                 } else ""
 
-                Surface(
-                    onClick = onCycleRepeatMode,
-                    shape = RoundedCornerShape(8.dp),
-                    color = if (state.repeatMode == RepeatMode.OFF) StudioSurfaceElevated else repeatAccent.copy(alpha = 0.14f),
-                    border = BorderStroke(
-                        1.dp,
-                        if (state.repeatMode == RepeatMode.OFF) StudioOutline else repeatAccent.copy(alpha = 0.5f)
-                    )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    if (state.savedTracks.size > 1) {
+                        val shuffleAccent = if (state.isShuffleEnabled) VioletBass else TextMuted
+                        Surface(
+                            onClick = onToggleShuffle,
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (state.isShuffleEnabled) VioletBassDim else StudioSurfaceElevated,
+                            border = BorderStroke(
+                                1.dp,
+                                if (state.isShuffleEnabled) VioletBass.copy(alpha = 0.6f) else StudioOutline
+                            )
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = StudioIcons.Shuffle,
+                                    contentDescription = "Toggle shuffle",
+                                    tint = shuffleAccent,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = "Shuffle",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (state.isShuffleEnabled) FontWeight.Bold else FontWeight.Medium,
+                                    color = shuffleAccent
+                                )
+                            }
+                        }
+                    }
+
+                    Surface(
+                        onClick = onCycleRepeatMode,
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (state.repeatMode == RepeatMode.OFF) StudioSurfaceElevated else repeatAccent.copy(alpha = 0.14f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (state.repeatMode == RepeatMode.OFF) StudioOutline else repeatAccent.copy(alpha = 0.5f)
+                        )
                     ) {
-                        Icon(
-                            imageVector = StudioIcons.RepeatLoop,
-                            contentDescription = "Cycle repeat mode",
-                            tint = repeatAccent,
-                            modifier = Modifier.size(12.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = "${state.repeatMode.shortLabel}$queueSuffix",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = repeatAccent
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Icon(
+                                imageVector = StudioIcons.RepeatLoop,
+                                contentDescription = "Cycle repeat mode",
+                                tint = repeatAccent,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "${state.repeatMode.shortLabel}$queueSuffix",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = repeatAccent
+                            )
+                        }
                     }
                 }
 

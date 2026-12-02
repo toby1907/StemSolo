@@ -536,6 +536,7 @@ internal fun KaraokeFullScreenStage(
     onDismiss: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onSkipBack: () -> Unit,
+    onNextTrack: () -> Unit,
     onToggleRecording: () -> Unit,
     onSeekToLine: (LyricLine) -> Unit,
     onNudgeOffset: (Int) -> Unit,
@@ -879,6 +880,17 @@ internal fun KaraokeFullScreenStage(
                                 contentDescription = if (state.isRecording) "Stop recording" else "Record vocals",
                                 modifier = Modifier.size(22.dp)
                             )
+                        }
+
+                        if (state.savedTracks.size > 1 && !state.isRecording) {
+                            IconButton(onClick = onNextTrack) {
+                                Icon(
+                                    imageVector = StudioIcons.SkipNext,
+                                    contentDescription = "Next song",
+                                    tint = TextPrimary,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                            }
                         }
                     }
                 }

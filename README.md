@@ -15,20 +15,25 @@
   - Native `MediaExtractor` + `MediaCodec` decoding ([AudioDecoder.kt](app/src/main/java/com/stemsolo/app/audio/AudioDecoder.kt)) straight to disk-backed 16-bit stereo PCM.
   - Multi-core **XNNPACK FP32 SIMD** inference ([TFLiteStemSeparatorEngine.kt](app/src/main/java/com/stemsolo/app/ml/TFLiteStemSeparatorEngine.kt)) preserving full 32-bit activation fidelity, paired with precomputed Float32 packed stereo FFT ([Fft.kt](app/src/main/java/com/stemsolo/app/ml/Fft.kt)), off-heap Direct `ByteBuffer` I/O, Wiener soft masking, exact time-domain vocal residual, and 64 KB sliding overlap-add rings.
 
-### 2. Real-Time Multi-Stem Mixer & Studio Visuals
-- **Lockstep `AudioTrack` Streaming ([StemAudioPlayer.kt](app/src/main/java/com/stemsolo/app/audio/StemAudioPlayer.kt)):** Single-thread serialized audio engine with live volume faders, **Mute / Solo**, instant mode presets (**Instruments / Original / Drums / Bass / Vocals**), and glitch-free 60fps waveform scrubbing.
-- **Live 18-Segment LED VU Meters & Master Halo:** Real-time per-stem RMS level meters and a pulsing Play button halo.
+### 2. Focused Studio UX, Multi-Stem Mixer & Queue Playback
+- **Clean 2-Tab Navigation (`Studio` | `Library`):** Dedicated Studio workspace with a pinned compact **Waveform + Transport** deck, 3 focused sub-tabs (**Mixer** | **Practice** | **Sing**), and a Spotify-style docked **Mini-Player Bar** when browsing your Library.
+- **Lockstep `AudioTrack` Streaming ([StemAudioPlayer.kt](app/src/main/java/com/stemsolo/app/audio/StemAudioPlayer.kt)):** Single-thread serialized audio engine with a unified compact mixer console, live 18-segment LED VU meters, **Mute / Solo**, instant mode presets (**Instruments / Original / Drums / Bass / Vocals**), and glitch-free 60fps waveform scrubbing.
+- **Repeat, Shuffle & Track Queue ([PlaybackQueue.kt](app/src/main/java/com/stemsolo/app/audio/PlaybackQueue.kt)):** **Loop All Songs**, zero-gap **Repeat 1**, **Repeat Off**, **Shuffle** with preserved previous-track order, and **Previous / Next** track skipping (preserving your active listening mode across songs).
 - **Custom Adaptive & Material You Monochrome App Icon** (`res/drawable/ic_launcher_*.xml`).
 
 ### 3. Background Playback & Android 13–16 Media Controls
 - **Foreground Media & Separation Service ([StemSoloService.kt](app/src/main/java/com/stemsolo/app/service/StemSoloService.kt)):** Keeps both long AI separations (`PARTIAL_WAKE_LOCK`) and live stem mixing running seamlessly with screen off or app minimized.
-- **Notification Shade & Lockscreen Controls:** Tap-to-reopen app (`setSessionActivity`), Play/Pause, `-10s` / `+10s` seek controls, live seekbar synced to playback speed, Audio Focus handling, and auto-pause on headphone unplug (`ACTION_AUDIO_BECOMING_NOISY`).
+- **Notification Shade & Lockscreen Controls:** Tap-to-reopen app (`setSessionActivity`), Play/Pause, **Previous / Next song** (including Bluetooth headsets), `-10s` / `+10s` seek controls, background auto-advance/looping, live seekbar synced to playback speed, Audio Focus handling, and auto-pause on headphone unplug (`ACTION_AUDIO_BECOMING_NOISY`).
 
 ### 4. Musician Practice Tools
 - **Sample-Exact A–B Loop Repeat:** Visual loop highlight on the waveform scrubber with lockstep wrap-around across all active stems.
 - **Pitch-Locked Tempo (`0.5×–1.5×`) & Key Transpose (`-6` to `+6` semitones):** Powered by Android `PlaybackParams` and equal-temperament pitch math ([PracticeMath.kt](app/src/main/java/com/stemsolo/app/audio/PracticeMath.kt)).
 
-### 5. Sing-Along Studio + Real-Time Studio Vocal FX & Mix Glue
+### 5. Karaoke Mode, Sing-Along Studio & Studio Vocal FX
+- **Auto-Scrolling Synced Lyrics ([LrcParser.kt](app/src/main/java/com/stemsolo/app/lyrics/LrcParser.kt), [LrcLibClient.kt](app/src/main/java/com/stemsolo/app/lyrics/LrcLibClient.kt), [KaraokeUi.kt](app/src/main/java/com/stemsolo/app/ui/KaraokeUi.kt)):**
+  - **1-Tap Online Synced Lyrics Search** via free `lrclib.net` with smart filename cleanup and duration-matched ranking — cached permanently in `lyrics.lrc` for 100% offline reuse.
+  - **Offline `.LRC` Import, Paste & Tap-to-Sync Studio:** Stamp timestamps in real time on plain lyrics, nudge timing (`±0.25s`), and tap any lyric line to seek.
+  - **Full-Screen Karaoke Stage:** Distraction-free dark stage with screen keep-awake, 3-dot intro/interlude entrance countdown, floating **Guide Vocals (0%–50%)** slider, quick Key Transpose (`-1 / +1 st`), Next Song, and live **REC**.
 - **Synced Vocal Overdub Recording ([VocalRecorder.kt](app/src/main/java/com/stemsolo/app/audio/VocalRecorder.kt), [RecordingAlignment.kt](app/src/main/java/com/stemsolo/app/audio/RecordingAlignment.kt)):** Punch-in recording over your custom stem mix with live mic LED VU meter, waveform take ribbon, and real-time **Timing Sync (`-250 ms` to `+250 ms`)** latency alignment.
 - **6-Stage Studio Vocal FX Chain ([VocalFxProcessor.kt](app/src/main/java/com/stemsolo/app/audio/VocalFxProcessor.kt)):** Transforms dry phone-mic recordings into mix-ready vocals identically in live playback and exported covers:
   1. 95 Hz rumble/pop High-Pass Filter

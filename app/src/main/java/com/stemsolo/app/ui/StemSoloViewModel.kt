@@ -91,6 +91,7 @@ data class StemSoloUiState(
     val loopEndMs: Long? = null,
     val isLoopEnabled: Boolean = false,
     val repeatMode: RepeatMode = RepeatMode.ALL,
+    val isShuffleEnabled: Boolean = false,
     val stemVolumes: Map<StemType, Float> = defaultInstrumentalVolumes(),
     val mutedStems: Set<StemType> = emptySet(),
     val soloStem: StemType? = null,
@@ -171,6 +172,7 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
     private var settingsPersistJob: Job? = null
     private var lyricsSearchJob: Job? = null
     private var trackSwitchJob: Job? = null
+    private var shuffledTrackOrder: List<String> = emptyList()
 
     private var cachedDecodedAudio: DecodedAudio? = null
 
@@ -471,12 +473,44 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun toggleShuffle() {
+        val state = _uiState.value
+        val nextShuffle = !state.isShuffleEnabled
+        shuffledTrackOrder = if (nextShuffle) {
+            PlaybackQueue.buildShuffledOrder(
+                trackIds = state.savedTracks.map { it.id },
+                currentTrackId = state.activeTrackId
+            )
+        } else {
+            emptyList()
+        }
+        _uiState.update {
+            it.copy(
+                isShuffleEnabled = nextShuffle,
+                statusMessage = if (nextShuffle) "Shuffle On" else "Shuffle Off"
+            )
+        }
+    }
+
+    private fun activeQueueTrackIds(state: StemSoloUiState): List<String> {
+        val rawIds = state.savedTracks.map { it.id }
+        if (!state.isShuffleEnabled) return rawIds
+        val reconciled = PlaybackQueue.reconcileShuffledOrder(
+            existingOrder = shuffledTrackOrder,
+            latestTrackIds = rawIds,
+            currentTrackId = state.activeTrackId
+        )
+        shuffledTrackOrder = reconciled
+        return reconciled
+    }
+
     fun skipToNextTrack() {
         val state = _uiState.value
         if (state.isProcessing || state.isRecording) return
         val tracks = state.savedTracks
+        val queueIds = activeQueueTrackIds(state)
         val action = PlaybackQueue.resolveManualNext(
-            trackIds = tracks.map { it.id },
+            trackIds = queueIds,
             currentTrackId = state.activeTrackId,
             repeatMode = state.repeatMode
         )
@@ -487,8 +521,9 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         val state = _uiState.value
         if (state.isProcessing || state.isRecording) return
         val tracks = state.savedTracks
+        val queueIds = activeQueueTrackIds(state)
         val action = PlaybackQueue.resolveManualPrevious(
-            trackIds = tracks.map { it.id },
+            trackIds = queueIds,
             currentTrackId = state.activeTrackId,
             positionMs = state.positionMs
         )
@@ -499,8 +534,9 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
         val state = _uiState.value
         if (state.isProcessing || state.isRecording) return
         val tracks = state.savedTracks
+        val queueIds = activeQueueTrackIds(state)
         val action = PlaybackQueue.resolveOnTrackComplete(
-            trackIds = tracks.map { it.id },
+            trackIds = queueIds,
             currentTrackId = state.activeTrackId,
             repeatMode = state.repeatMode
         )

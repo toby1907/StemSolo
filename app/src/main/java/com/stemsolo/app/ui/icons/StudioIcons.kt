@@ -483,6 +483,23 @@ object StudioIcons {
         }
     }
 
+    val Shuffle: ImageVector by lazy {
+        icon("Shuffle") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(16f, 4f); lineTo(20f, 7f); lineTo(16f, 10f)
+                moveTo(4f, 17f); lineTo(9f, 17f); lineTo(15f, 7f); lineTo(20f, 7f)
+                moveTo(16f, 14f); lineTo(20f, 17f); lineTo(16f, 20f)
+                moveTo(4f, 7f); lineTo(9f, 7f); lineTo(11f, 10.3f)
+                moveTo(13.2f, 14f); lineTo(15f, 17f); lineTo(20f, 17f)
+            }
+        }
+    }
+
     private inline fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector {
         return ImageVector.Builder(
             name = name,

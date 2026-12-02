@@ -1,5 +1,7 @@
 package com.stemsolo.app.audio
 
+import kotlin.random.Random
+
 /**
  * Playback repeat & queue cycling modes.
  *
@@ -32,6 +34,47 @@ sealed interface QueueNavigationResult {
 object PlaybackQueue {
 
     const val PREVIOUS_RESTART_THRESHOLD_MS = 3000L
+
+    /**
+     * Builds a shuffled queue order of [trackIds] that pins [currentTrackId] at index 0 (when
+     * present) so turning Shuffle ON never interrupts or jumps away from the currently playing song.
+     */
+    fun buildShuffledOrder(
+        trackIds: List<String>,
+        currentTrackId: String?,
+        random: Random = Random.Default
+    ): List<String> {
+        if (trackIds.size <= 1) return trackIds
+        val others = trackIds.filter { it != currentTrackId }.shuffled(random)
+        return if (currentTrackId != null && currentTrackId in trackIds) {
+            listOf(currentTrackId) + others
+        } else {
+            others
+        }
+    }
+
+    /**
+     * Keeps an existing shuffled queue synchronized when tracks are added or deleted from the
+     * library without scrambling the current order unnecessarily.
+     */
+    fun reconcileShuffledOrder(
+        existingOrder: List<String>,
+        latestTrackIds: List<String>,
+        currentTrackId: String?,
+        random: Random = Random.Default
+    ): List<String> {
+        if (latestTrackIds.isEmpty()) return emptyList()
+        val validSet = latestTrackIds.toSet()
+        val kept = existingOrder.filter { it in validSet }
+        val keptSet = kept.toSet()
+        val added = latestTrackIds.filter { it !in keptSet }.shuffled(random)
+        val combined = kept + added
+        return if (combined.isEmpty()) {
+            buildShuffledOrder(latestTrackIds, currentTrackId, random)
+        } else {
+            combined
+        }
+    }
 
     /**
      * Resolves what should happen when the active song finishes naturally.
