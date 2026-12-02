@@ -14,9 +14,21 @@ android {
         minSdk = 24
         targetSdk = 37
         versionCode = 1
-        versionName = "1.0"
+        versionName = "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        create("release") {
+            val storePath = System.getenv("STEMSOLO_KEYSTORE_PATH")
+            if (!storePath.isNullOrBlank() && file(storePath).exists()) {
+                storeFile = file(storePath)
+                storePassword = System.getenv("STEMSOLO_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("STEMSOLO_KEY_ALIAS")
+                keyPassword = System.getenv("STEMSOLO_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
@@ -24,6 +36,16 @@ android {
             optimization {
                 enable = true
                 packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
+            }
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+            val customRelease = signingConfigs.getByName("release")
+            signingConfig = if (customRelease.storeFile != null) {
+                customRelease
+            } else {
+                signingConfigs.getByName("debug")
             }
         }
     }
