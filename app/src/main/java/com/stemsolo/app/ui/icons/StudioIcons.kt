@@ -367,6 +367,42 @@ object StudioIcons {
         }
     }
 
+    val Search: ImageVector by lazy {
+        icon("Search") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(11f, 4f)
+                arcTo(7f, 7f, 0f, true, true, 10.99f, 4f)
+                moveTo(16.2f, 16.2f)
+                lineTo(20.5f, 20.5f)
+            }
+        }
+    }
+
+    val EditPencil: ImageVector by lazy {
+        icon("EditPencil") {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.8f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(16.5f, 3.5f)
+                lineTo(20.5f, 7.5f)
+                lineTo(8f, 20f)
+                horizontalLineTo(4f)
+                verticalLineTo(16f)
+                close()
+                moveTo(14f, 6f)
+                lineTo(18f, 10f)
+            }
+        }
+    }
+
     private inline fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector {
         return ImageVector.Builder(
             name = name,

@@ -46,6 +46,18 @@ enum class EnginePreference {
     SPECTRAL_DSP
 }
 
+enum class LibraryFilter(val label: String) {
+    ALL("All"),
+    FOUR_STEM("4-Stem"),
+    COVERS("Covers");
+
+    fun matches(track: SavedTrack): Boolean = when (this) {
+        ALL -> true
+        FOUR_STEM -> track.isFourStem
+        COVERS -> track.hasVocalTake
+    }
+}
+
 enum class ExportFormat(
     val extension: String,
     val mimeType: String,

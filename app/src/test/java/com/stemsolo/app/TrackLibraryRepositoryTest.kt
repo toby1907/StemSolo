@@ -1,5 +1,6 @@
 package com.stemsolo.app
 
+import com.stemsolo.app.audio.LibraryFilter
 import com.stemsolo.app.audio.PcmFileIo
 import com.stemsolo.app.audio.SeparatedStems
 import com.stemsolo.app.audio.StemAudioCodec
@@ -298,6 +299,46 @@ class TrackLibraryRepositoryTest {
             repo.deleteVocalTake(saved.id)
             assertFalse(repo.listAll().single().hasVocalTake)
             assertNull(repo.loadVocalTakeForPlayback(saved.id, recCacheDir))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun renameAndLibraryFiltersWorkAsExpected() {
+        val root = File(System.getProperty("java.io.tmpdir"), "stemsolo_rename_test_${System.currentTimeMillis()}").apply {
+            mkdirs()
+        }
+        val cacheDir = File(root, "cache").apply { mkdirs() }
+        val libDir = File(root, "library")
+        try {
+            val repo = TrackLibraryRepository(libDir)
+            val pcm = File(cacheDir, "a.pcm").also { PcmFileIo.writeFloatArrayToFile(it, floatArrayOf(0.1f, 0.1f)) }
+            val saved = repo.save(
+                SeparatedStems(
+                    title = "messy_mp3_download_128k",
+                    sampleRate = 44100,
+                    frameCount = 1,
+                    durationMs = 1000L,
+                    instrumentalFile = pcm,
+                    vocalsFile = pcm,
+                    waveformPeaks = listOf(0.5f),
+                    engineName = "Test",
+                    isNeuralModel = false,
+                    processingTimeMs = 10L
+                )
+            )
+
+            // Blank rename rejected
+            assertNull(repo.rename(saved.id, "   "))
+            // Clean rename persists to disk
+            assertEquals("Midnight Groove", repo.rename(saved.id, "  Midnight Groove  "))
+            val reloaded = repo.listAll().single()
+            assertEquals("Midnight Groove", reloaded.title)
+
+            assertTrue(LibraryFilter.ALL.matches(reloaded))
+            assertFalse(LibraryFilter.FOUR_STEM.matches(reloaded))
+            assertFalse(LibraryFilter.COVERS.matches(reloaded))
         } finally {
             root.deleteRecursively()
         }

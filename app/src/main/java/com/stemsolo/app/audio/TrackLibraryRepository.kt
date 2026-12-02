@@ -220,6 +220,30 @@ class TrackLibraryRepository(
         return if (dir.exists() && dir.isDirectory) dir.deleteRecursively() else false
     }
 
+    /**
+     * Renames a saved track's display title inside `meta.properties`.
+     * Returns the trimmed new title if successful, or `null` if blank/missing.
+     */
+    fun rename(trackId: String, newTitle: String): String? {
+        val cleaned = newTitle.trim()
+        if (cleaned.isEmpty()) return null
+        val metaFile = File(File(libraryRoot, trackId), FILE_META)
+        if (!metaFile.isFile) return null
+        return try {
+            val props = Properties()
+            InputStreamReader(FileInputStream(metaFile), Charsets.UTF_8).use { reader ->
+                props.load(reader)
+            }
+            props.setProperty(KEY_TITLE, cleaned)
+            OutputStreamWriter(FileOutputStream(metaFile), Charsets.UTF_8).use { writer ->
+                props.store(writer, "StemSolo Saved Track")
+            }
+            cleaned
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     fun clearAll() {
         libraryRoot.listFiles()?.forEach { it.deleteRecursively() }
     }

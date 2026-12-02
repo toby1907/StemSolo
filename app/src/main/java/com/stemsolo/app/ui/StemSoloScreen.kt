@@ -48,6 +48,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -84,6 +86,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.stemsolo.app.audio.EnginePreference
 import com.stemsolo.app.audio.ExportFormat
+import com.stemsolo.app.audio.LibraryFilter
 import com.stemsolo.app.audio.MixPreset
 import com.stemsolo.app.audio.PracticeMath
 import com.stemsolo.app.audio.RecordingAlignment
@@ -123,6 +126,7 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
     var showExportSheet by remember { mutableStateOf(false) }
     var selectedExportFormat by remember { mutableStateOf(ExportFormat.M4A) }
     var trackPendingDelete by remember { mutableStateOf<SavedTrack?>(null) }
+    var trackPendingRename by remember { mutableStateOf<SavedTrack?>(null) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -370,19 +374,70 @@ fun StemSoloScreen(viewModel: StemSoloViewModel) {
 
             if (state.savedTracks.isNotEmpty() && !state.isProcessing) {
                 SavedLibrarySection(
-                    tracks = state.savedTracks,
+                    allTracks = state.savedTracks,
+                    filteredTracks = state.filteredSavedTracks,
                     activeTrackId = state.activeTrackId,
                     totalBytes = state.totalLibraryBytes,
+                    query = state.libraryQuery,
+                    selectedFilter = state.libraryFilter,
+                    onQueryChange = viewModel::setLibraryQuery,
+                    onSelectFilter = viewModel::setLibraryFilter,
                     onSelectTrack = { track ->
                         viewModel.openSavedTrack(track)
                         uiScope.launch { scrollState.animateScrollTo(0) }
                     },
+                    onRequestRename = { trackPendingRename = it },
                     onRequestDelete = { trackPendingDelete = it }
                 )
             }
 
             Spacer(modifier = Modifier.height(16.dp))
         }
+    }
+
+    trackPendingRename?.let { pending ->
+        var draftTitle by remember(pending.id) { mutableStateOf(pending.title) }
+        AlertDialog(
+            onDismissRequest = { trackPendingRename = null },
+            containerColor = StudioSurface,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            title = { Text("Rename Song") },
+            text = {
+                OutlinedTextField(
+                    value = draftTitle,
+                    onValueChange = { draftTitle = it },
+                    singleLine = true,
+                    label = { Text("Song Title") },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = CyanInstrument,
+                        unfocusedBorderColor = StudioOutline,
+                        focusedLabelColor = CyanInstrument,
+                        unfocusedLabelColor = TextSecondary,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                        cursorColor = CyanInstrument
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = draftTitle.trim().isNotEmpty(),
+                    onClick = {
+                        viewModel.renameSavedTrack(pending, draftTitle)
+                        trackPendingRename = null
+                    }
+                ) {
+                    Text("Save", color = CyanInstrument, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { trackPendingRename = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            }
+        )
     }
 
     trackPendingDelete?.let { pending ->
@@ -2375,10 +2430,16 @@ private fun ErrorBanner(message: String, onDismiss: () -> Unit) {
 
 @Composable
 private fun SavedLibrarySection(
-    tracks: List<SavedTrack>,
+    allTracks: List<SavedTrack>,
+    filteredTracks: List<SavedTrack>,
     activeTrackId: String?,
     totalBytes: Long,
+    query: String,
+    selectedFilter: LibraryFilter,
+    onQueryChange: (String) -> Unit,
+    onSelectFilter: (LibraryFilter) -> Unit,
     onSelectTrack: (SavedTrack) -> Unit,
+    onRequestRename: (SavedTrack) -> Unit,
     onRequestDelete: (SavedTrack) -> Unit
 ) {
     Column(
@@ -2404,7 +2465,7 @@ private fun SavedLibrarySection(
                 color = TextPrimary,
                 modifier = Modifier.weight(1f)
             )
-            val trackLabel = if (tracks.size == 1) "1 song" else "${tracks.size} songs"
+            val trackLabel = if (allTracks.size == 1) "1 song" else "${allTracks.size} songs"
             Text(
                 text = "$trackLabel • ${formatBytes(totalBytes)}",
                 style = MaterialTheme.typography.labelMedium,
@@ -2412,7 +2473,109 @@ private fun SavedLibrarySection(
             )
         }
 
-        tracks.forEach { track ->
+        if (allTracks.size >= 2 || query.isNotEmpty() || selectedFilter != LibraryFilter.ALL) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                singleLine = true,
+                placeholder = {
+                    Text(
+                        text = "Search saved songs...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextMuted
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = StudioIcons.Search,
+                        contentDescription = null,
+                        tint = TextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                trailingIcon = if (query.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { onQueryChange("") }) {
+                            Icon(
+                                imageVector = StudioIcons.Close,
+                                contentDescription = "Clear search",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                } else null,
+                shape = RoundedCornerShape(14.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = StudioSurface,
+                    unfocusedContainerColor = StudioSurface,
+                    focusedBorderColor = CyanInstrument.copy(alpha = 0.7f),
+                    unfocusedBorderColor = StudioOutline,
+                    focusedTextColor = TextPrimary,
+                    unfocusedTextColor = TextPrimary,
+                    cursorColor = CyanInstrument
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                LibraryFilter.entries.forEach { filter ->
+                    val count = allTracks.count { filter.matches(it) }
+                    val accent = when (filter) {
+                        LibraryFilter.ALL -> CyanInstrument
+                        LibraryFilter.FOUR_STEM -> VioletBass
+                        LibraryFilter.COVERS -> CoralVocal
+                    }
+                    PracticeChip(
+                        label = "${filter.label} ($count)",
+                        selected = selectedFilter == filter,
+                        accent = accent,
+                        onClick = { onSelectFilter(filter) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        if (filteredTracks.isEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = StudioSurface,
+                border = BorderStroke(1.dp, StudioOutline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 20.dp, horizontal = 16.dp)
+                ) {
+                    Text(
+                        text = if (query.isNotBlank()) {
+                            "No songs match \"$query\""
+                        } else {
+                            "No songs in ${selectedFilter.label}"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary
+                    )
+                    TextButton(
+                        onClick = {
+                            onQueryChange("")
+                            onSelectFilter(LibraryFilter.ALL)
+                        }
+                    ) {
+                        Text("Show All Songs", color = CyanInstrument)
+                    }
+                }
+            }
+        }
+
+        filteredTracks.forEach { track ->
             val isActive = track.id == activeTrackId
             Surface(
                 onClick = { onSelectTrack(track) },
@@ -2492,7 +2655,21 @@ private fun SavedLibrarySection(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    IconButton(onClick = { onRequestDelete(track) }) {
+                    IconButton(
+                        onClick = { onRequestRename(track) },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = StudioIcons.EditPencil,
+                            contentDescription = "Rename ${track.title}",
+                            tint = TextMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { onRequestDelete(track) },
+                        modifier = Modifier.size(36.dp)
+                    ) {
                         Icon(
                             imageVector = StudioIcons.Trash,
                             contentDescription = "Delete ${track.title}",

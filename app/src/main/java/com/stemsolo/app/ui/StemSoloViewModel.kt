@@ -10,6 +10,7 @@ import com.stemsolo.app.audio.AudioExporter
 import com.stemsolo.app.audio.DecodedAudio
 import com.stemsolo.app.audio.EnginePreference
 import com.stemsolo.app.audio.ExportFormat
+import com.stemsolo.app.audio.LibraryFilter
 import com.stemsolo.app.audio.MixPreset
 import com.stemsolo.app.audio.PracticeMath
 import com.stemsolo.app.audio.RecordingAlignment
@@ -52,6 +53,8 @@ data class StemSoloUiState(
     val stems: SeparatedStems? = null,
     val activeTrackId: String? = null,
     val savedTracks: List<SavedTrack> = emptyList(),
+    val libraryQuery: String = "",
+    val libraryFilter: LibraryFilter = LibraryFilter.ALL,
     val canReprocessCurrentTrack: Boolean = false,
     val isPlaying: Boolean = false,
     val positionMs: Long = 0L,
@@ -97,6 +100,18 @@ data class StemSoloUiState(
 
     val totalLibraryBytes: Long
         get() = savedTracks.sumOf { it.sizeBytes }
+
+    val filteredSavedTracks: List<SavedTrack>
+        get() {
+            val q = libraryQuery.trim()
+            return savedTracks.filter { track ->
+                libraryFilter.matches(track) && (
+                    q.isEmpty() ||
+                        track.title.contains(q, ignoreCase = true) ||
+                        track.engineName.contains(q, ignoreCase = true)
+                    )
+            }
+        }
 
     val hasActiveVocalTake: Boolean
         get() = vocalTake != null && !isVocalTakeMuted && vocalTakeGain > 0.01f
@@ -405,6 +420,35 @@ class StemSoloViewModel(application: Application) : AndroidViewModel(application
                     positionMs = if (isActive) 0L else state.positionMs,
                     durationMs = if (isActive) 0L else state.durationMs,
                     statusMessage = "Deleted '${track.title}' from library"
+                )
+            }
+        }
+    }
+
+    fun setLibraryQuery(query: String) {
+        _uiState.update { it.copy(libraryQuery = query) }
+    }
+
+    fun setLibraryFilter(filter: LibraryFilter) {
+        _uiState.update { it.copy(libraryFilter = filter) }
+    }
+
+    fun renameSavedTrack(track: SavedTrack, newTitle: String) {
+        val cleaned = newTitle.trim()
+        if (cleaned.isEmpty() || cleaned == track.title) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val savedName = libraryRepository.rename(track.id, cleaned) ?: return@launch
+            val updated = libraryRepository.listAll()
+            val isActive = _uiState.value.activeTrackId == track.id
+            val updatedStems = if (isActive) _uiState.value.stems?.copy(title = savedName) else _uiState.value.stems
+            if (isActive && updatedStems != null) {
+                StemSessionHolder.updateActiveStems(updatedStems)
+            }
+            _uiState.update { state ->
+                state.copy(
+                    savedTracks = updated,
+                    stems = updatedStems,
+                    statusMessage = "Renamed to \"$savedName\""
                 )
             }
         }
